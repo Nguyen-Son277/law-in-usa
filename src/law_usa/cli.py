@@ -638,7 +638,7 @@ def sync_push(
     if not json_output:
         console.print(
             f"[cyan]Pushing {total} documents (id > {start_id}) to {pusher.import_url} "
-            f"in batches of {batch_size}{' [dry-run]' if dry_run else ''}...[/cyan]"
+            f"in batches of {batch_size}{' (dry-run)' if dry_run else ''}...[/cyan]"
         )
 
     def _on_batch(batch: Any, rep: Any) -> None:

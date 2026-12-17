@@ -113,6 +113,17 @@ async def test_admin_import_requires_token_supports_gzip_and_is_idempotent(
         r = await client.post(url, content=gzip.compress(b"[]"), headers=ok_hdr)
         assert r.status_code == 422
 
+    # A secondary token is accepted alongside the primary one (additive, rotatable sync token)
+    app2 = create_app(settings=_settings(admin_api_token_secondary="sync-only-token-42"), async_pool=async_pool)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://testserver") as client2:
+        hdr2 = {"Content-Encoding": "gzip", "Content-Type": "application/json"}
+        r = await client2.post(url, content=_payload([]), headers={**hdr2, "X-Admin-Token": "sync-only-token-42"})
+        assert r.status_code == 200
+        r = await client2.post(url, content=_payload([]), headers={**hdr2, "X-Admin-Token": ADMIN})
+        assert r.status_code == 200
+        r = await client2.post(url, content=_payload([]), headers={**hdr2, "X-Admin-Token": "sync-only-token-4"})
+        assert r.status_code == 403
+
     with sync_pool.connection() as conn:
         row = conn.execute(
             "SELECT content_hash FROM legal_documents WHERE canonical_id = %s", (items[0]["canonical_id"],)

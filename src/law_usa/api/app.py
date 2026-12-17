@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hmac
 import io
 import json
 import logging
@@ -183,10 +184,20 @@ def _split_csv_list(values: list[str] | None) -> list[str] | None:
 
 
 def _enforce_admin_access(request: Request, settings: Settings) -> None:
-    expected_token = (settings.admin_api_token or "").strip()
-    if expected_token:
+    expected_tokens = [
+        tok
+        for tok in (
+            (settings.admin_api_token or "").strip(),
+            (settings.admin_api_token_secondary or "").strip(),
+        )
+        if tok
+    ]
+    if expected_tokens:
         provided = (request.headers.get("X-Admin-Token") or "").strip()
-        if provided != expected_token:
+        if not provided or not any(
+            hmac.compare_digest(provided.encode("utf-8"), tok.encode("utf-8"))
+            for tok in expected_tokens
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="Invalid or missing X-Admin-Token header.",

@@ -12,6 +12,7 @@ venv/
 # Environment & local secrets
 .env
 .env.local
+.sync_admin_token
 
 # Test & coverage caches
 .pytest_cache/

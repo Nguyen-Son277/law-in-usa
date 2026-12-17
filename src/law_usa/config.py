@@ -60,6 +60,9 @@ class Settings(BaseSettings):
 
     # Optional admin token for non-localhost config updates
     admin_api_token: str | None = None
+    # Optional second accepted X-Admin-Token (e.g. a rotatable token for bulk corpus sync),
+    # so automation can be granted/revoked without changing the primary ADMIN_API_TOKEN.
+    admin_api_token_secondary: str | None = None
 
     # Local dataset cache directory (e.g. Open US Law Parquet files)
     data_cache_dir: Path = Path("data/cache")
