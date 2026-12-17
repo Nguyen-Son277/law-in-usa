@@ -23,9 +23,16 @@ def resolve_migrations_dir(explicit: Path | None = None) -> Path:
         return candidate
 
     candidate = Path(__file__).resolve().parents[3] / "migrations"
-    if not candidate.is_dir():
-        raise FileNotFoundError(f"Default migrations directory does not exist: {candidate}")
-    return candidate
+    if candidate.is_dir():
+        return candidate
+
+    cwd_candidate = Path.cwd() / "migrations"
+    if cwd_candidate.is_dir():
+        return cwd_candidate
+
+    raise FileNotFoundError(
+        f"Default migrations directory does not exist (checked {candidate} and {cwd_candidate})"
+    )
 
 
 def apply_migrations(database_url: str, migrations_dir: Path | None = None) -> list[str]:
