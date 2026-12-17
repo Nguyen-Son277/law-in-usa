@@ -10,10 +10,17 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from law_usa.agents.on_demand_fetcher import OnDemandFetchResult, OnDemandLegalFetcher
 from law_usa.agents.state_registry import STATE_REGISTRY
 from law_usa.ai.packer import EvidencePack, EvidencePacker
 from law_usa.config import Settings, get_settings
-from law_usa.models import DocType, extract_citations, validate_jurisdiction
+from law_usa.models import (
+    DocType,
+    StructuredFederalCitation,
+    extract_citations,
+    parse_structured_federal_citation,
+    validate_jurisdiction,
+)
 from law_usa.retrieval.retriever import (
     AsyncLegalEvidenceRetriever,
     EvidenceItem,
@@ -89,6 +96,112 @@ class LegalAnalysisBrief(BaseModel):
     timing: AnalysisTiming = Field(default_factory=AnalysisTiming)
     llm_model_used: str | None = None
     llm_error: str | None = None
+
+
+_DIRECT_CITATION_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English conversational / statutory stopwords
+        "what",
+        "is",
+        "are",
+        "was",
+        "were",
+        "does",
+        "do",
+        "did",
+        "say",
+        "says",
+        "mean",
+        "means",
+        "about",
+        "explain",
+        "describe",
+        "summarize",
+        "summary",
+        "tell",
+        "me",
+        "the",
+        "a",
+        "an",
+        "under",
+        "of",
+        "in",
+        "on",
+        "to",
+        "for",
+        "cover",
+        "covers",
+        "governing",
+        "law",
+        "statute",
+        "regulation",
+        "rule",
+        "section",
+        "code",
+        "federal",
+        "please",
+        # Vietnamese conversational / statutory stopwords
+        "luật",
+        "điều",
+        "khoản",
+        "quy",
+        "định",
+        "gì",
+        "là",
+        "về",
+        "của",
+        "ở",
+        "trong",
+        "theo",
+        "những",
+        "nào",
+        "thế",
+        "giải",
+        "thích",
+        "cho",
+        "tôi",
+        "biết",
+        "xin",
+        "hỏi",
+    }
+)
+
+
+def _is_exact_primary_item(
+    item: EvidenceItem, parsed: StructuredFederalCitation
+) -> bool:
+    if item.doc_type != DocType.FEDERAL_LAW:
+        return False
+    lower_cits = {c.lower() for c in parsed.candidate_citations}
+    upper_ids = {cid.upper() for cid in parsed.candidate_canonical_ids}
+    return (
+        item.citation.lower() in lower_cits
+        or item.canonical_id.upper() in upper_ids
+    )
+
+
+def _is_direct_citation_text(
+    question: str,
+    extracted_citations: list[str],
+) -> bool:
+    """Return True if stripping extracted citations + punctuation + bilingual stopwords leaves <= 1 token."""
+    if not extracted_citations:
+        return False
+    stripped = question or ""
+    candidates = sorted(
+        {c for c in [*extracted_citations, *extract_citations(stripped)] if c},
+        key=len,
+        reverse=True,
+    )
+    for cite in candidates:
+        stripped = re.sub(re.escape(cite), " ", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"[^\w\s]|_", " ", stripped.lower(), flags=re.UNICODE)
+    remaining = [
+        tok
+        for tok in stripped.split()
+        if tok and tok not in _DIRECT_CITATION_STOPWORDS
+    ]
+    return len(remaining) <= 1
 
 
 def detect_response_language(text: str) -> str:
@@ -192,11 +305,24 @@ class LegalAnalystAgent:
         *,
         settings: Settings | None = None,
         http_client: httpx.AsyncClient | None = None,
+        on_demand_fetcher: OnDemandLegalFetcher | None = None,
     ) -> None:
         self._retriever = retriever
         self._settings = settings or get_settings()
         self._packer = EvidencePacker()
         self._http_client = http_client
+        self._on_demand_fetcher = on_demand_fetcher
+
+    def _get_on_demand_fetcher(self) -> OnDemandLegalFetcher | None:
+        if self._on_demand_fetcher is not None:
+            return self._on_demand_fetcher
+        if getattr(self._retriever, "_pool", None) is None:
+            return None
+        self._on_demand_fetcher = OnDemandLegalFetcher(
+            self._retriever,
+            settings=self._settings,
+        )
+        return self._on_demand_fetcher
 
     def _llm_endpoint_and_headers(self) -> tuple[str, str, dict[str, str]] | None:
         base_url = (self._settings.llm_api_base_url or "").strip().rstrip("/")
@@ -393,12 +519,14 @@ class LegalAnalystAgent:
             "Rules:\n"
             "1. Cite supporting authorities inline using ONLY the exact bracketed handles present in the evidence "
             "(e.g., [E1], [E2]) alongside the official citation.\n"
-            "2. NEVER invent, guess, or cite any [E#] handle or legal statute/case that is NOT in the provided evidence.\n"
-            "3. If the retrieved evidence does not directly answer part of the question or a jurisdiction is missing, "
+            "2. For each cited [E#] authority, include the verified official Source URL from the evidence block "
+            "(e.g., https://www.law.cornell.edu/... or https://www.ecfr.gov/... or https://www.govinfo.gov/...).\n"
+            "3. NEVER invent, guess, or cite any [E#] handle, URL, or legal statute/case that is NOT in the provided evidence.\n"
+            "4. If the retrieved evidence does not directly answer part of the question or a jurisdiction is missing, "
             "explicitly state that gap rather than speculating.\n"
-            "4. Organize your answer cleanly in IRAC format: Issue (Vấn đề pháp lý), Governing Authorities (Cơ sở pháp lý & Án lệ), "
+            "5. Organize your answer cleanly in IRAC format: Issue (Vấn đề pháp lý), Governing Authorities (Cơ sở pháp lý & Án lệ), "
             "Analysis (Phân tích áp dụng), and Conclusion & Gaps (Kết luận & Giới hạn dữ liệu).\n"
-            f"5. {lang_instruction}"
+            f"6. {lang_instruction}"
         )
 
         messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -434,9 +562,10 @@ class LegalAnalystAgent:
             f"Retrieved {pack.packed_count} controlling/persuasive authorities (mode: {pack.effective_search_mode}):",
         ]
         for entry in pack.entries[:10]:
+            source_suffix = f" | Source: {entry.source_url}" if entry.source_url else ""
             lines.append(
                 f"- {entry.handle} {entry.citation} ({entry.jurisdiction}, {entry.effective_or_decision_date.isoformat()}) "
-                f"— {entry.title} [{entry.authority_group}]"
+                f"— {entry.title} [{entry.authority_group}]{source_suffix}"
             )
         return "\n".join(lines)
 
@@ -479,39 +608,225 @@ class LegalAnalystAgent:
             DocType.CASE,
         }
 
-        # Step 2: Parallel multi-branch PostgreSQL retrieval
+        # Step 2: Parallel multi-branch PostgreSQL retrieval + on-demand official fetch
         t_ret_start = time.perf_counter()
         primary_q = plan.english_search_query
-        queries: list[EvidenceQuery] = []
+        extracted_cites = plan.extracted_citations[:4]
+        cite_jur = target_jurs[0] if len(target_jurs) == 1 else None
 
-        if DocType.FEDERAL_LAW in allowed_doc_types and (
-            not cleaned_explicit_jurs or "US-FED" in cleaned_explicit_jurs
-        ):
-            queries.append(
-                EvidenceQuery(
-                    q=primary_q,
-                    jurisdictions=["US-FED"],
-                    doc_types=[DocType.FEDERAL_LAW],
-                    search_mode=search_mode,
-                    semantic_weight=semantic_weight,
-                    limit=per_branch_limit,
-                )
+        collected: list[EvidenceItem] = []
+        effective_mode = "lexical"
+
+        # Step 2a: Citation Fast-Path + R1/R3 Guarded On-Demand Fetch
+        cite_outcomes = (
+            await asyncio.gather(
+                *(
+                    self._retriever.lookup_by_citation(
+                        cite,
+                        jurisdiction=cite_jur,
+                        limit=4,
+                        include_full_text=True,
+                    )
+                    for cite in extracted_cites
+                ),
+                return_exceptions=True,
             )
-        if DocType.CASE in allowed_doc_types and (
-            not cleaned_explicit_jurs or "US-FED" in cleaned_explicit_jurs
-        ):
-            queries.append(
-                EvidenceQuery(
-                    q=primary_q,
-                    jurisdictions=["US-FED"],
-                    doc_types=[DocType.CASE],
-                    search_mode=search_mode,
-                    semantic_weight=semantic_weight,
-                    limit=per_branch_limit,
+            if extracted_cites
+            else []
+        )
+
+        parsed_cite_pairs: list[tuple[str, StructuredFederalCitation | None]] = []
+        structured_cites_found: list[StructuredFederalCitation] = []
+        for cite, outcome in zip(extracted_cites, cite_outcomes):
+            if isinstance(outcome, Exception):
+                logger.warning("Analyst citation lookup failed for %r: %s", cite, outcome)
+            elif isinstance(outcome, list):
+                collected.extend(outcome)
+            parsed_cite = parse_structured_federal_citation(cite)
+            parsed_cite_pairs.append((cite, parsed_cite))
+            if parsed_cite is not None:
+                structured_cites_found.append(parsed_cite)
+
+        step2a_db_exact_primary = any(
+            _is_exact_primary_item(item, parsed_cite)
+            for _, parsed_cite in parsed_cite_pairs
+            if parsed_cite is not None
+            for item in collected
+        )
+
+        if "US-FED" in target_jurs and DocType.FEDERAL_LAW in allowed_doc_types:
+            missing_fetch_targets: list[str] = []
+            seen_fetch_canonicals: set[str] = set()
+            for cite, parsed_cite in parsed_cite_pairs:
+                if parsed_cite is None:
+                    continue
+                has_exact = any(
+                    _is_exact_primary_item(item, parsed_cite) for item in collected
                 )
+                if not has_exact and parsed_cite.canonical_citation not in seen_fetch_canonicals:
+                    seen_fetch_canonicals.add(parsed_cite.canonical_citation)
+                    missing_fetch_targets.append(cite)
+
+            if missing_fetch_targets:
+                fetcher = self._get_on_demand_fetcher()
+                if fetcher is not None:
+                    fetch_outcomes = await asyncio.gather(
+                        *(
+                            fetcher.resolve_or_fetch(cite)
+                            for cite in missing_fetch_targets
+                        ),
+                        return_exceptions=True,
+                    )
+                    for fetch_outcome in fetch_outcomes:
+                        if isinstance(fetch_outcome, Exception):
+                            logger.warning(
+                                "On-demand legal fetch failed cleanly: %s",
+                                fetch_outcome,
+                            )
+                            continue
+                        if isinstance(fetch_outcome, OnDemandFetchResult):
+                            collected.extend(fetch_outcome.primary_items)
+                            collected.extend(fetch_outcome.related_cases)
+
+        # Step 2b: Direct-Citation Fast Path (< 50ms) vs Full Multi-Branch Retrieval
+        all_cites_structured = bool(extracted_cites) and all(
+            parsed_cite is not None for _, parsed_cite in parsed_cite_pairs
+        )
+        direct_text = _is_direct_citation_text(question, extracted_cites)
+        is_direct_citation_query = (
+            bool(structured_cites_found)
+            and all_cites_structured
+            and "US-FED" in target_jurs
+            and not state_jurs
+            and step2a_db_exact_primary
+            and direct_text
+        )
+
+        has_step2a_cases = any(item.doc_type == DocType.CASE for item in collected)
+
+        if is_direct_citation_query:
+            primary_cite = structured_cites_found[0].canonical_citation
+            fast_query: EvidenceQuery | None = None
+
+            if search_mode == SearchMode.LEXICAL:
+                if DocType.CASE in allowed_doc_types and not has_step2a_cases:
+                    fast_query = EvidenceQuery(
+                        q=primary_cite,
+                        jurisdictions=["US-FED"],
+                        doc_types=[DocType.CASE],
+                        search_mode=SearchMode.LEXICAL,
+                        semantic_weight=semantic_weight,
+                        limit=per_branch_limit,
+                    )
+            else:
+                embeddings_ready = False
+                has_cached_vec = False
+                get_embed_state = getattr(
+                    self._retriever, "_get_embedding_state_async", None
+                )
+                if callable(get_embed_state):
+                    try:
+                        embed_state = await get_embed_state()
+                        embeddings_ready = bool(
+                            embed_state.config.is_configured
+                            and embed_state.has_chunks
+                            and embed_state.active_dim is not None
+                            and embed_state.client is not None
+                        )
+                        if embeddings_ready and embed_state.client is not None:
+                            cache_get = getattr(embed_state.client, "_cache_get", None)
+                            has_cached_vec = callable(cache_get) and (
+                                cache_get(primary_cite) is not None
+                            )
+                    except Exception as exc:
+                        logger.debug("Embedding state check skipped: %s", exc)
+                        embeddings_ready = False
+
+                use_vector_mode = embeddings_ready and (
+                    has_cached_vec
+                    or search_mode in (SearchMode.HYBRID, SearchMode.SEMANTIC)
+                )
+                if use_vector_mode:
+                    if DocType.CASE in allowed_doc_types and not has_step2a_cases:
+                        single_doc_types: list[DocType] | None = [DocType.CASE]
+                    elif DocType.FEDERAL_LAW in allowed_doc_types:
+                        single_doc_types = [DocType.FEDERAL_LAW]
+                    elif DocType.CASE in allowed_doc_types:
+                        single_doc_types = [DocType.CASE]
+                    else:
+                        single_doc_types = list(allowed_doc_types)
+                    fast_query = EvidenceQuery(
+                        q=primary_cite,
+                        jurisdictions=["US-FED"],
+                        doc_types=single_doc_types,
+                        search_mode=search_mode,
+                        semantic_weight=semantic_weight,
+                        limit=per_branch_limit,
+                    )
+                elif DocType.CASE in allowed_doc_types and not has_step2a_cases:
+                    fast_query = EvidenceQuery(
+                        q=primary_cite,
+                        jurisdictions=["US-FED"],
+                        doc_types=[DocType.CASE],
+                        search_mode=SearchMode.LEXICAL,
+                        semantic_weight=semantic_weight,
+                        limit=per_branch_limit,
+                    )
+
+            if fast_query is not None:
+                try:
+                    outcome = await self._retriever.search(fast_query)
+                    collected.extend(outcome.items)
+                    if outcome.effective_search_mode != "lexical":
+                        effective_mode = outcome.effective_search_mode
+                except Exception as exc:
+                    logger.warning("Analyst direct-citation search failed: %s", exc)
+
+            # Populate cross_referenced_authorities in-memory, skipping extra_refs DB lookups
+            referenced = list(plan.extracted_citations)
+            seen_refs = set(referenced)
+            for item in collected[:6]:
+                for ref in item.provenance.get("citations_referenced") or []:
+                    if ref not in seen_refs and len(referenced) < 4:
+                        seen_refs.add(ref)
+                        referenced.append(ref)
+        else:
+            effective_primary_q = (
+                structured_cites_found[0].canonical_citation
+                if (
+                    direct_text
+                    and all_cites_structured
+                    and len(structured_cites_found) == 1
+                    and "US-FED" in target_jurs
+                    and not state_jurs
+                )
+                else primary_q
             )
-        if DocType.STATE_LAW in allowed_doc_types:
-            if state_jurs:
+            queries: list[EvidenceQuery] = []
+
+            if DocType.FEDERAL_LAW in allowed_doc_types and "US-FED" in target_jurs:
+                queries.append(
+                    EvidenceQuery(
+                        q=effective_primary_q,
+                        jurisdictions=["US-FED"],
+                        doc_types=[DocType.FEDERAL_LAW],
+                        search_mode=search_mode,
+                        semantic_weight=semantic_weight,
+                        limit=per_branch_limit,
+                    )
+                )
+            if DocType.CASE in allowed_doc_types and "US-FED" in target_jurs:
+                queries.append(
+                    EvidenceQuery(
+                        q=effective_primary_q,
+                        jurisdictions=["US-FED"],
+                        doc_types=[DocType.CASE],
+                        search_mode=search_mode,
+                        semantic_weight=semantic_weight,
+                        limit=per_branch_limit,
+                    )
+                )
+            if DocType.STATE_LAW in allowed_doc_types and state_jurs:
                 queries.append(
                     EvidenceQuery(
                         q=primary_q,
@@ -522,83 +837,76 @@ class LegalAnalystAgent:
                         limit=per_branch_limit,
                     )
                 )
-            elif not cleaned_explicit_jurs:
+
+            # Run up to 2 secondary translated sub-queries across target_jurs (never None)
+            for sec_q in plan.secondary_queries[:2]:
+                queries.append(
+                    EvidenceQuery(
+                        q=sec_q,
+                        jurisdictions=target_jurs,
+                        doc_types=doc_types,
+                        search_mode=search_mode,
+                        semantic_weight=semantic_weight,
+                        limit=max(3, per_branch_limit // 2),
+                    )
+                )
+
+            if not queries:
                 queries.append(
                     EvidenceQuery(
                         q=primary_q,
-                        doc_types=[DocType.STATE_LAW],
+                        jurisdictions=target_jurs,
+                        doc_types=doc_types,
                         search_mode=search_mode,
                         semantic_weight=semantic_weight,
                         limit=per_branch_limit,
                     )
                 )
 
-        # Also run up to 2 secondary translated sub-queries across target jurisdictions
-        for sec_q in plan.secondary_queries[:2]:
-            queries.append(
-                EvidenceQuery(
-                    q=sec_q,
-                    jurisdictions=cleaned_explicit_jurs,
-                    doc_types=doc_types,
-                    search_mode=search_mode,
-                    semantic_weight=semantic_weight,
-                    limit=max(3, per_branch_limit // 2),
-                )
+            search_outcomes = await asyncio.gather(
+                *(self._retriever.search(q) for q in queries),
+                return_exceptions=True,
             )
-
-        if not queries:
-            queries.append(
-                EvidenceQuery(
-                    q=primary_q,
-                    jurisdictions=cleaned_explicit_jurs,
-                    doc_types=doc_types,
-                    search_mode=search_mode,
-                    semantic_weight=semantic_weight,
-                    limit=per_branch_limit,
-                )
-            )
-
-        search_coros = [self._retriever.search(q) for q in queries]
-        cite_coros = [
-            self._retriever.lookup_by_citation(cite, limit=3)
-            for cite in plan.extracted_citations[:4]
-        ]
-
-        outcomes = await asyncio.gather(
-            *search_coros, *cite_coros, return_exceptions=True
-        )
-
-        collected: list[EvidenceItem] = []
-        effective_mode = "lexical"
-        for outcome in outcomes:
-            if isinstance(outcome, Exception):
-                logger.warning("Analyst retrieval sub-task failed: %s", outcome)
-                continue
-            if isinstance(outcome, list):
-                collected.extend(outcome)
-            else:
+            for outcome in search_outcomes:
+                if isinstance(outcome, Exception):
+                    logger.warning("Analyst retrieval sub-task failed: %s", outcome)
+                    continue
                 collected.extend(outcome.items)
                 if outcome.effective_search_mode != "lexical":
                     effective_mode = outcome.effective_search_mode
 
-        # Cross-verify up to 3 referenced citations surfaced in the initial hits
-        referenced: list[str] = list(plan.extracted_citations)
-        seen_refs: set[str] = set(referenced)
-        for item in collected[:6]:
-            for ref in item.provenance.get("citations_referenced") or []:
-                if ref not in seen_refs and len(referenced) < 4:
-                    seen_refs.add(ref)
-                    referenced.append(ref)
+            # Cross-verify up to 3 referenced citations surfaced in the initial hits
+            referenced = list(plan.extracted_citations)
+            seen_refs = set(referenced)
+            for item in collected[:6]:
+                for ref in item.provenance.get("citations_referenced") or []:
+                    if ref not in seen_refs and len(referenced) < 4:
+                        seen_refs.add(ref)
+                        referenced.append(ref)
 
-        extra_refs = [r for r in referenced if r not in plan.extracted_citations]
-        if extra_refs:
-            ref_outcomes = await asyncio.gather(
-                *(self._retriever.lookup_by_citation(ref, limit=2) for ref in extra_refs),
-                return_exceptions=True,
-            )
-            for out in ref_outcomes:
-                if isinstance(out, list):
-                    collected.extend(out)
+            extra_refs = [r for r in referenced if r not in plan.extracted_citations]
+            if extra_refs:
+                ref_outcomes = await asyncio.gather(
+                    *(
+                        self._retriever.lookup_by_citation(
+                            ref, jurisdiction=cite_jur, limit=2
+                        )
+                        for ref in extra_refs
+                    ),
+                    return_exceptions=True,
+                )
+                for out in ref_outcomes:
+                    if isinstance(out, list):
+                        collected.extend(out)
+
+        # Enforce R1 post-collection jurisdiction & doc_type guard
+        target_jur_set = set(target_jurs)
+        collected = [
+            item
+            for item in collected
+            if item.jurisdiction in target_jur_set
+            and (state_jurs or item.doc_type != DocType.STATE_LAW)
+        ]
 
         retrieval_ms = round((time.perf_counter() - t_ret_start) * 1000.0, 2)
 

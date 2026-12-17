@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 
@@ -70,10 +71,16 @@ _HORIZONTAL_WS_RE = re.compile(r"[ \t\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 
 _CITATION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Federal Statutes: e.g. 42 U.S.C. § 1983, 18 U.S.C. § 1030(a)(1)
-    re.compile(r"\b\d+\s+U\.?S\.?C\.?\s*§+\s*[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+\))*"),
-    # Federal Regulations: e.g. 17 C.F.R. § 240.10b-5, 29 C.F.R. Part 1910
-    re.compile(r"\b\d+\s+C\.?F\.?R\.?\s*(?:§+\s*|Part\s+)[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+\))*"),
+    # Federal Statutes: e.g. 42 U.S.C. § 1983, 42 USC 1983, 42 U.S.C. section 1983, 18 U.S.C. § 1030(a)(1)
+    re.compile(
+        r"\b\d+\s+U\.?\s*S\.?\s*C\.?(?:\s*(?:§+\s*|sec\.?\s+|section\s+)|\s+)\d+[0-9A-Za-z]*(?:[.-][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+\))*",
+        re.IGNORECASE,
+    ),
+    # Federal Regulations: e.g. 17 C.F.R. § 240.10b-5, 17 CFR 240.10b-5, 29 C.F.R. Part 1910
+    re.compile(
+        r"\b\d+\s+C\.?\s*F\.?\s*R\.?(?:\s*(?:§+\s*|Part\s+|sec\.?\s+|section\s+)|\s+)\d+[0-9A-Za-z]*(?:[.-][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+\))*",
+        re.IGNORECASE,
+    ),
     # US Supreme Court Reports: e.g. 609 U.S. 1106
     re.compile(r"\b\d+\s+U\.S\.\s+\d+\b"),
     # Federal Reporters: e.g. 123 F.3d 456, 500 F. Supp. 2d 100
@@ -171,6 +178,109 @@ def derive_summary(content_text: str, max_length: int = 600) -> str:
     if last_space > cutoff // 2:
         sliced = sliced[:last_space]
     return f"{sliced.rstrip()}..."
+
+
+_STRUCTURED_USC_RE = re.compile(
+    r"(\d+)\s+U\.?\s*S\.?\s*C\.?(?:\s*(?:§+\s*|sec\.?\s+|section\s+)|\s+)(\d+[0-9A-Za-z]*(?:[.-][0-9A-Za-z]+)*)((?:\([0-9A-Za-z]+\))*)",
+    re.IGNORECASE,
+)
+_STRUCTURED_CFR_RE = re.compile(
+    r"(\d+)\s+C\.?\s*F\.?\s*R\.?(?:\s*(?:§+\s*|(Part)\s+|sec\.?\s+|section\s+)|\s+)(\d+[0-9A-Za-z]*(?:[.-][0-9A-Za-z]+)*)((?:\([0-9A-Za-z]+\))*)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredFederalCitation:
+    """Normalized representation of a structured U.S.C. or C.F.R. citation."""
+
+    code_family: Literal["usc", "cfr"]
+    title: int
+    section: str
+    subsection: str | None
+    is_part: bool
+    canonical_citation: str
+    full_citation: str
+    candidate_citations: tuple[str, ...]
+    candidate_canonical_ids: tuple[str, ...]
+
+
+def parse_structured_federal_citation(citation: str) -> StructuredFederalCitation | None:
+    """Parse a structured federal U.S.C. or C.F.R. citation into normalized components."""
+    if not isinstance(citation, str) or not citation:
+        return None
+    cleaned = normalize_inline_text(citation)
+    if not cleaned:
+        return None
+
+    usc_match = _STRUCTURED_USC_RE.fullmatch(cleaned)
+    if usc_match is not None:
+        title = int(usc_match.group(1))
+        section = usc_match.group(2)
+        subsection = usc_match.group(3) or None
+        canonical_citation = f"{title} U.S.C. § {section}"
+        full_citation = f"{canonical_citation}{subsection or ''}"
+        candidate_citations = (
+            (full_citation, canonical_citation)
+            if subsection is not None
+            else (canonical_citation,)
+        )
+        candidate_canonical_ids = (
+            f"uscode-{title}-sec-{section}",
+            f"{title}-usc-{section.replace('.', '-')}",
+            f"cornell-usc-{title}-{section}",
+        )
+        return StructuredFederalCitation(
+            code_family="usc",
+            title=title,
+            section=section,
+            subsection=subsection,
+            is_part=False,
+            canonical_citation=canonical_citation,
+            full_citation=full_citation,
+            candidate_citations=candidate_citations,
+            candidate_canonical_ids=candidate_canonical_ids,
+        )
+
+    cfr_match = _STRUCTURED_CFR_RE.fullmatch(cleaned)
+    if cfr_match is not None:
+        title = int(cfr_match.group(1))
+        is_part = bool(cfr_match.group(2))
+        section = cfr_match.group(3)
+        subsection = cfr_match.group(4) or None
+        if is_part:
+            canonical_citation = f"{title} C.F.R. Part {section}"
+            candidate_canonical_ids = (
+                f"cfr-title-{title}-part-{section}",
+                f"{title}-cfr-part-{section.replace('.', '-')}",
+                f"cornell-cfr-{title}-part-{section}",
+            )
+        else:
+            canonical_citation = f"{title} C.F.R. § {section}"
+            candidate_canonical_ids = (
+                f"cfr-title-{title}-sec-{section}",
+                f"{title}-cfr-{section.replace('.', '-')}",
+                f"cornell-cfr-{title}-{section}",
+            )
+        full_citation = f"{canonical_citation}{subsection or ''}"
+        candidate_citations = (
+            (full_citation, canonical_citation)
+            if subsection is not None
+            else (canonical_citation,)
+        )
+        return StructuredFederalCitation(
+            code_family="cfr",
+            title=title,
+            section=section,
+            subsection=subsection,
+            is_part=is_part,
+            canonical_citation=canonical_citation,
+            full_citation=full_citation,
+            candidate_citations=candidate_citations,
+            candidate_canonical_ids=candidate_canonical_ids,
+        )
+
+    return None
 
 
 def extract_citations(text: str) -> list[str]:

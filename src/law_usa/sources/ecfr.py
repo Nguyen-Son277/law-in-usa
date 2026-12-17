@@ -61,7 +61,7 @@ def parse_ecfr_xml(
         return []
 
     records: list[RawLegalRecord] = []
-    for div8 in root.xpath(".//DIV8"):
+    for div8 in root.xpath("descendant-or-self::DIV8"):
         sec_type = (div8.get("TYPE") or "").upper()
         if sec_type and sec_type != "SECTION":
             continue

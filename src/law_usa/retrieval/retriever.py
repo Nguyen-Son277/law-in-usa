@@ -14,7 +14,14 @@ from law_usa.config import Settings, get_settings
 from law_usa.embeddings.client import ExternalEmbeddingClient, ExternalEmbeddingError
 from law_usa.embeddings.config_store import EmbeddingConfigStore, EmbeddingProviderConfig
 from law_usa.embeddings.indexer import format_pgvector_literal, vector_cast_type
-from law_usa.models import US_STATE_CODES, DatePrecision, DocType, validate_jurisdiction
+from law_usa.models import (
+    US_STATE_CODES,
+    DatePrecision,
+    DocType,
+    StructuredFederalCitation,
+    parse_structured_federal_citation,
+    validate_jurisdiction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +175,39 @@ class CoverageStats(BaseModel):
     latest_runs: list[CollectionRunSummary] = Field(default_factory=list)
 
 
+def _dedupe_preserve_order(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for item in values:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+def _build_structured_citation_params(
+    raw_citation: str,
+    parsed: StructuredFederalCitation,
+) -> dict[str, list[str]]:
+    return {
+        "structured_canonical_ids": _dedupe_preserve_order(
+            [
+                raw_citation.upper(),
+                *(cid.upper() for cid in parsed.candidate_canonical_ids),
+            ]
+        ),
+        "structured_citations_lower": _dedupe_preserve_order(
+            [
+                raw_citation.lower(),
+                *(c.lower() for c in parsed.candidate_citations),
+            ]
+        ),
+        "structured_citations_exact": _dedupe_preserve_order(
+            [raw_citation, *parsed.candidate_citations]
+        ),
+    }
+
+
 def _build_common_filter_clauses(
     query: EvidenceQuery, *, alias: str = ""
 ) -> tuple[list[str], dict[str, Any]]:
@@ -192,17 +232,32 @@ def _build_common_filter_clauses(
         params["date_to"] = query.date_to
 
     if query.citation is not None:
-        conditions.append(
-            "("
-            f"upper({prefix}canonical_id) = upper(%(citation)s) "
-            f"OR lower({prefix}citation) = lower(%(citation)s) "
-            f"OR ({prefix}docket_number IS NOT NULL AND lower({prefix}docket_number) = lower(%(citation)s)) "
-            f"OR {prefix}citations_referenced @> ARRAY[%(citation)s]::text[] "
-            f"OR {prefix}citation %% %(citation)s "
-            f"OR ({prefix}docket_number IS NOT NULL AND {prefix}docket_number %% %(citation)s)"
-            ")"
-        )
+        parsed_citation = parse_structured_federal_citation(query.citation)
         params["citation"] = query.citation
+        if parsed_citation is not None:
+            params.update(
+                _build_structured_citation_params(query.citation, parsed_citation)
+            )
+            conditions.append(
+                "("
+                f"upper({prefix}canonical_id) = ANY(%(structured_canonical_ids)s) "
+                f"OR lower({prefix}citation) = ANY(%(structured_citations_lower)s) "
+                f"OR ({prefix}docket_number IS NOT NULL AND lower({prefix}docket_number) = lower(%(citation)s)) "
+                f"OR {prefix}citations_referenced @> ARRAY[%(citation)s]::text[] "
+                f"OR {prefix}citations_referenced && %(structured_citations_exact)s::text[]"
+                ")"
+            )
+        else:
+            conditions.append(
+                "("
+                f"upper({prefix}canonical_id) = upper(%(citation)s) "
+                f"OR lower({prefix}citation) = lower(%(citation)s) "
+                f"OR ({prefix}docket_number IS NOT NULL AND lower({prefix}docket_number) = lower(%(citation)s)) "
+                f"OR {prefix}citations_referenced @> ARRAY[%(citation)s]::text[] "
+                f"OR {prefix}citation %% %(citation)s "
+                f"OR ({prefix}docket_number IS NOT NULL AND {prefix}docket_number %% %(citation)s)"
+                ")"
+            )
 
     return conditions, params
 
@@ -223,15 +278,40 @@ def build_search_query_sql(query: EvidenceQuery) -> tuple[str, dict[str, Any]]:
     if query.q is not None:
         params["q"] = query.q
         params["fts_cap"] = max((int(query.limit) + int(query.offset)) * 20, 500)
+        q_parsed = parse_structured_federal_citation(query.q)
 
         fts_where = " AND ".join(
             [*common_conditions, "search_vector @@ websearch_to_tsquery('english', %(q)s)"]
         )
-        cite_where = " AND ".join([*common_conditions, "citation %% %(q)s"])
-        docket_where = " AND ".join(
-            [*common_conditions, "docket_number IS NOT NULL AND docket_number %% %(q)s"]
-        )
-        title_where = " AND ".join([*common_conditions, "title %% %(q)s"])
+        if q_parsed is not None:
+            q_struct_params = _build_structured_citation_params(query.q, q_parsed)
+            params["q_structured_canonical_ids"] = q_struct_params[
+                "structured_canonical_ids"
+            ]
+            params["q_structured_citations_lower"] = q_struct_params[
+                "structured_citations_lower"
+            ]
+            cite_where = " AND ".join(
+                [
+                    *common_conditions,
+                    "(upper(canonical_id) = ANY(%(q_structured_canonical_ids)s) "
+                    "OR lower(citation) = ANY(%(q_structured_citations_lower)s))",
+                ]
+            )
+            trgm_union_sql = f"SELECT id FROM legal_documents WHERE {cite_where}"
+        else:
+            cite_where = " AND ".join([*common_conditions, "citation %% %(q)s"])
+            docket_where = " AND ".join(
+                [*common_conditions, "docket_number IS NOT NULL AND docket_number %% %(q)s"]
+            )
+            title_where = " AND ".join([*common_conditions, "title %% %(q)s"])
+            trgm_union_sql = (
+                f"SELECT id FROM legal_documents WHERE {cite_where}\n"
+                f"                UNION\n"
+                f"                SELECT id FROM legal_documents WHERE {docket_where}\n"
+                f"                UNION\n"
+                f"                SELECT id FROM legal_documents WHERE {title_where}"
+            )
 
         snippet_sql = (
             "ts_headline(\n"
@@ -283,11 +363,7 @@ WITH ranked AS (
                     + 0.3 * COALESCE(similarity(d2.title, %(q)s), 0.0)
                 )::double precision AS trgm_score
             FROM (
-                SELECT id FROM legal_documents WHERE {cite_where}
-                UNION
-                SELECT id FROM legal_documents WHERE {docket_where}
-                UNION
-                SELECT id FROM legal_documents WHERE {title_where}
+                {trgm_union_sql}
             ) trgm_ids
             JOIN legal_documents d2 ON d2.id = trgm_ids.id
         ) t ON t.id = f.id
@@ -521,14 +597,39 @@ ORDER BY r.relevance_score DESC, r.effective_or_decision_date DESC, r.id DESC
         return sql, params
 
     # HYBRID mode: Reciprocal Rank Fusion (RRF) of split FTS+trigram lexical and pgvector semantic candidates
+    q_parsed = parse_structured_federal_citation(query.q)
     fts_where = " AND ".join(
         [*doc_filters_bare, "search_vector @@ websearch_to_tsquery('english', %(q)s)"]
     )
-    cite_where = " AND ".join([*doc_filters_bare, "citation %% %(q)s"])
-    docket_where = " AND ".join(
-        [*doc_filters_bare, "docket_number IS NOT NULL AND docket_number %% %(q)s"]
-    )
-    title_where = " AND ".join([*doc_filters_bare, "title %% %(q)s"])
+    if q_parsed is not None:
+        q_struct_params = _build_structured_citation_params(query.q, q_parsed)
+        params["q_structured_canonical_ids"] = q_struct_params[
+            "structured_canonical_ids"
+        ]
+        params["q_structured_citations_lower"] = q_struct_params[
+            "structured_citations_lower"
+        ]
+        cite_where = " AND ".join(
+            [
+                *doc_filters_bare,
+                "(upper(canonical_id) = ANY(%(q_structured_canonical_ids)s) "
+                "OR lower(citation) = ANY(%(q_structured_citations_lower)s))",
+            ]
+        )
+        trgm_union_sql = f"SELECT id FROM legal_documents WHERE {cite_where}"
+    else:
+        cite_where = " AND ".join([*doc_filters_bare, "citation %% %(q)s"])
+        docket_where = " AND ".join(
+            [*doc_filters_bare, "docket_number IS NOT NULL AND docket_number %% %(q)s"]
+        )
+        title_where = " AND ".join([*doc_filters_bare, "title %% %(q)s"])
+        trgm_union_sql = (
+            f"SELECT id FROM legal_documents WHERE {cite_where}\n"
+            f"        UNION\n"
+            f"        SELECT id FROM legal_documents WHERE {docket_where}\n"
+            f"        UNION\n"
+            f"        SELECT id FROM legal_documents WHERE {title_where}"
+        )
 
     sql = f"""
 WITH lexical_fts AS (
@@ -551,11 +652,7 @@ lexical_trgm AS (
             + 0.3 * COALESCE(similarity(d2.title, %(q)s), 0.0)
         )::double precision AS trgm_score
     FROM (
-        SELECT id FROM legal_documents WHERE {cite_where}
-        UNION
-        SELECT id FROM legal_documents WHERE {docket_where}
-        UNION
-        SELECT id FROM legal_documents WHERE {title_where}
+        {trgm_union_sql}
     ) trgm_ids
     JOIN legal_documents d2 ON d2.id = trgm_ids.id
 ),
@@ -668,21 +765,58 @@ def build_citation_lookup_sql(
     if limit < 1 or limit > 100:
         raise ValueError("limit must be between 1 and 100")
 
+    parsed = parse_structured_federal_citation(cleaned_citation)
+
     params: dict[str, Any] = {
         "citation": cleaned_citation,
         "limit": int(limit),
     }
 
-    conditions = [
-        "("
-        "upper(canonical_id) = upper(%(citation)s) "
-        "OR lower(citation) = lower(%(citation)s) "
-        "OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s)) "
-        "OR citations_referenced @> ARRAY[%(citation)s]::text[] "
-        "OR citation %% %(citation)s "
-        "OR (docket_number IS NOT NULL AND docket_number %% %(citation)s)"
-        ")"
-    ]
+    if parsed is not None:
+        params.update(_build_structured_citation_params(cleaned_citation, parsed))
+        conditions = [
+            "("
+            "upper(canonical_id) = ANY(%(structured_canonical_ids)s) "
+            "OR lower(citation) = ANY(%(structured_citations_lower)s) "
+            "OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s)) "
+            "OR citations_referenced @> ARRAY[%(citation)s]::text[] "
+            "OR citations_referenced && %(structured_citations_exact)s::text[]"
+            ")"
+        ]
+        exact_priority_sql = (
+            "CASE\n"
+            "                WHEN upper(canonical_id) = ANY(%(structured_canonical_ids)s)\n"
+            "                    OR lower(citation) = ANY(%(structured_citations_lower)s)\n"
+            "                    OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s))\n"
+            "                THEN 2\n"
+            "                WHEN citations_referenced @> ARRAY[%(citation)s]::text[]\n"
+            "                    OR citations_referenced && %(structured_citations_exact)s::text[]\n"
+            "                THEN 1\n"
+            "                ELSE 0\n"
+            "            END"
+        )
+    else:
+        conditions = [
+            "("
+            "upper(canonical_id) = upper(%(citation)s) "
+            "OR lower(citation) = lower(%(citation)s) "
+            "OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s)) "
+            "OR citations_referenced @> ARRAY[%(citation)s]::text[] "
+            "OR citation %% %(citation)s "
+            "OR (docket_number IS NOT NULL AND docket_number %% %(citation)s)"
+            ")"
+        ]
+        exact_priority_sql = (
+            "CASE\n"
+            "                WHEN upper(canonical_id) = upper(%(citation)s)\n"
+            "                    OR lower(citation) = lower(%(citation)s)\n"
+            "                    OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s))\n"
+            "                THEN 2\n"
+            "                WHEN citations_referenced @> ARRAY[%(citation)s]::text[]\n"
+            "                THEN 1\n"
+            "                ELSE 0\n"
+            "            END"
+        )
 
     if jurisdiction is not None and jurisdiction.strip():
         params["jurisdiction"] = validate_jurisdiction(jurisdiction)
@@ -697,15 +831,7 @@ WITH ranked AS (
         id,
         effective_or_decision_date,
         (
-            CASE
-                WHEN upper(canonical_id) = upper(%(citation)s)
-                    OR lower(citation) = lower(%(citation)s)
-                    OR (docket_number IS NOT NULL AND lower(docket_number) = lower(%(citation)s))
-                THEN 2
-                WHEN citations_referenced @> ARRAY[%(citation)s]::text[]
-                THEN 1
-                ELSE 0
-            END
+            {exact_priority_sql}
         ) AS exact_priority,
         (
             GREATEST(

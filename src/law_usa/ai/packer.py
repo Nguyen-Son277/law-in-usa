@@ -157,13 +157,16 @@ class EvidencePacker:
 
         for item in ordered:
             rank, group_label = classify_authority(item)
-            raw_excerpt = (
-                item.matched_chunk_text
-                or item.snippet
-                or item.summary
-                or item.full_text
-                or item.title
-            )
+            if item.retrieval_mode == "citation" and item.full_text and item.full_text.strip():
+                raw_excerpt = item.full_text
+            else:
+                raw_excerpt = (
+                    item.matched_chunk_text
+                    or item.snippet
+                    or item.summary
+                    or item.full_text
+                    or item.title
+                )
             excerpt = _clean_excerpt(raw_excerpt, max_chars=excerpt_max_chars)
             handle = f"[E{len(entries) + 1}]"
             block = (
