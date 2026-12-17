@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>law-in-usa — Embedding Provider &amp; Hybrid Search Console</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #131b31;
+      --surface-2: #1a2442;
+      --border: #2a375e;
+      --text: #e8eefc;
+      --muted: #93a4cc;
+      --accent: #4f8cff;
+      --accent-hover: #3b76e8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #162246 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .container { max-width: 1080px; margin: 0 auto; padding: 28px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+    }
+    header h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.01em; }
+    header p { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+      border-radius: 999px; font-size: 0.78rem; font-weight: 600; border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .badge.ok { border-color: rgba(34,197,94,0.45); color: #86efac; background: rgba(34,197,94,0.12); }
+    .badge.warn { border-color: rgba(245,158,11,0.45); color: #fcd34d; background: rgba(245,158,11,0.12); }
+    .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; }
+    @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 20px; margin-bottom: 20px; box-shadow: 0 12px 30px rgba(0,0,0,0.22);
+    }
+    .card h2 { margin: 0 0 6px; font-size: 1.08rem; }
+    .card .subtitle { margin: 0 0 16px; color: var(--muted); font-size: 0.85rem; }
+    .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .preset-btn {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 5px 10px; font-size: 0.78rem; cursor: pointer;
+    }
+    .preset-btn:hover { border-color: var(--accent); color: #fff; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 5px; color: #cbd5f5; }
+    .field input, .field select {
+      width: 100%; background: #0d1428; border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 9px 12px; font-size: 0.9rem; font-family: inherit;
+    }
+    .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
+    .field .hint { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+    .input-wrap { display: flex; gap: 6px; }
+    .input-wrap input { flex: 1; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    button.primary {
+      background: var(--accent); color: #fff; border: none; border-radius: 8px;
+      padding: 10px 16px; font-weight: 600; font-size: 0.88rem; cursor: pointer;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 14px; font-weight: 600; font-size: 0.86rem; cursor: pointer;
+    }
+    button.secondary:hover { border-color: var(--accent); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .status-box {
+      margin-top: 14px; padding: 11px 13px; border-radius: 8px; font-size: 0.84rem;
+      display: none; white-space: pre-wrap; word-break: break-word;
+    }
+    .status-box.ok { display: block; background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; }
+    .status-box.err { display: block; background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; }
+    .status-box.info { display: block; background: rgba(79,140,255,0.14); border: 1px solid rgba(79,140,255,0.4); color: #dbeafe; }
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+    .stat-tile {
+      background: #0d1428; border: 1px solid var(--border); border-radius: 9px; padding: 12px;
+    }
+    .stat-tile .k { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-tile .v { font-size: 1.25rem; font-weight: 700; margin-top: 2px; font-family: var(--mono); }
+    .progress-bar { height: 8px; background: #0d1428; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); margin: 10px 0 14px; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); width: 0%; transition: width 0.3s ease; }
+    .mono { font-family: var(--mono); font-size: 0.8rem; }
+    .result-item {
+      background: #0d1428; border: 1px solid var(--border); border-radius: 9px;
+      padding: 13px; margin-top: 10px;
+    }
+    .result-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .result-cite { font-weight: 700; color: #93c5fd; }
+    .result-meta { font-size: 0.78rem; color: var(--muted); font-family: var(--mono); }
+    .result-snippet { font-size: 0.86rem; color: #dbe5ff; margin-top: 6px; }
+    .result-link { font-size: 0.78rem; color: #60a5fa; text-decoration: none; }
+    .result-link:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>law-in-usa — Embedding &amp; Hybrid Search Settings</h1>
+        <p>Configure your external OpenAI-compatible Embedding Provider (URL, API Key, Model), build pgvector HNSW indexes, and test Hybrid Search. &nbsp;|&nbsp; <a href="/" style="color: #60a5fa; text-decoration: none; font-weight: 600;">&#8592; Open AI Legal Q&amp;A UI</a></p>
+      </div>
+      <div id="config-badge" class="badge warn">Checking status...</div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>1. External Embedding Provider</h2>
+        <p class="subtitle">Supports any OpenAI-compatible <code>/embeddings</code> endpoint (OpenAI, Gemini OpenAI-compat, OpenRouter, Voyage, LiteLLM, vLLM, Ollama).</p>
+
+        <div class="presets">
+          <button type="button" class="preset-btn" onclick="applyPreset('openai')">OpenAI</button>
+          <button type="button" class="preset-btn" onclick="applyPreset('gemini')">Gemini (OpenAI-compat)</button>
+          <button type="button" class="preset-btn" onclick="applyPreset('openrouter')">OpenRouter</button>
+          <button type="button" class="preset-btn" onclick="applyPreset('voyage')">Voyage Law-2</button>
+          <button type="button" class="preset-btn" onclick="applyPreset('ollama')">Ollama Local</button>
+        </div>
+
+        <form id="embedding-form" onsubmit="saveConfig(event)">
+          <div class="field">
+            <label for="api_base_url">API Base URL</label>
+            <input id="api_base_url" type="url" required placeholder="https://api.openai.com/v1" />
+            <div class="hint">Either base URL (<code>.../v1</code>) or full endpoint (<code>.../v1/embeddings</code>).</div>
+          </div>
+
+          <div class="field">
+            <label for="api_key">API Key <span id="key-status" class="mono" style="color: var(--muted); font-weight: 400;"></span></label>
+            <div class="input-wrap">
+              <input id="api_key" type="password" autocomplete="off" placeholder="sk-... (leave blank to keep existing saved key)" />
+              <button type="button" class="secondary" onclick="toggleKey()">Show</button>
+            </div>
+            <div class="hint">Stored in local PostgreSQL <code>embedding_config</code>. Always masked on read; optional for keyless local proxies.</div>
+          </div>
+
+          <div class="field">
+            <label for="model_name">Model Name</label>
+            <input id="model_name" type="text" required placeholder="text-embedding-3-small" />
+          </div>
+
+          <div class="row-3">
+            <div class="field">
+              <label for="dimensions">Dimensions (optional)</label>
+              <input id="dimensions" type="number" min="64" max="4000" placeholder="Auto-detect" />
+            </div>
+            <div class="field">
+              <label for="batch_size">Batch Size</label>
+              <input id="batch_size" type="number" min="1" max="256" value="32" />
+            </div>
+            <div class="field">
+              <label for="timeout_seconds">Timeout (s)</label>
+              <input id="timeout_seconds" type="number" min="5" max="300" step="1" value="60" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="admin_token">Admin Token (only if <code>ADMIN_API_TOKEN</code> is set)</label>
+            <input id="admin_token" type="password" autocomplete="off" placeholder="Optional X-Admin-Token header" />
+          </div>
+
+          <div class="actions">
+            <button type="button" class="secondary" id="btn-test" onclick="testConfig()">Test Connection &amp; Detect Dim</button>
+            <button type="submit" class="primary" id="btn-save">Save Configuration</button>
+          </div>
+          <div id="config-msg" class="status-box"></div>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>2. pgvector Coverage &amp; Backfill</h2>
+        <p class="subtitle">Incremental chunking &amp; HNSW index status (supports <code>vector</code> &le; 2000d and <code>halfvec</code> up to 4000d).</p>
+
+        <div class="stat-grid">
+          <div class="stat-tile"><div class="k">Total Docs</div><div class="v" id="st-total">-</div></div>
+          <div class="stat-tile"><div class="k">Embedded Docs</div><div class="v" id="st-embedded">-</div></div>
+          <div class="stat-tile"><div class="k">Pending Docs</div><div class="v" id="st-pending">-</div></div>
+          <div class="stat-tile"><div class="k">Vector Chunks</div><div class="v" id="st-chunks">-</div></div>
+        </div>
+
+        <div class="progress-bar"><div id="st-progress" class="progress-fill"></div></div>
+
+        <div class="mono" style="color: var(--muted); margin-bottom: 14px;">
+          <div>Active Model: <strong id="st-model" style="color: var(--text);">-</strong></div>
+          <div>Dimensions: <strong id="st-dim" style="color: var(--text);">-</strong></div>
+          <div>HNSW Index: <strong id="st-hnsw" style="color: var(--text);">-</strong></div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="bf-limit">Doc Limit (0 = all pending)</label>
+            <input id="bf-limit" type="number" min="0" value="100" />
+          </div>
+          <div class="field">
+            <label for="bf-jurisdiction">Jurisdiction (optional)</label>
+            <input id="bf-jurisdiction" type="text" placeholder="e.g. US-FED,US-CA" />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" id="btn-backfill" onclick="triggerBackfill()">Run Embedding Backfill</button>
+          <button type="button" class="secondary" onclick="loadStatus()">Refresh</button>
+        </div>
+        <div id="backfill-msg" class="status-box"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>3. Hybrid Search Playground (<code>/v1/evidence/search</code>)</h2>
+      <p class="subtitle">Compare <code>auto</code>, <code>lexical</code>, <code>semantic</code>, and <code>hybrid</code> (Reciprocal Rank Fusion) retrieval live against PostgreSQL.</p>
+
+      <form onsubmit="runSearch(event)">
+        <div class="row-2">
+          <div class="field">
+            <label for="sq">Legal Query</label>
+            <input id="sq" type="text" placeholder="e.g. deprivation of constitutional civil rights under state law" />
+          </div>
+          <div class="row-3">
+            <div class="field">
+              <label for="smode">Search Mode</label>
+              <select id="smode">
+                <option value="auto">auto</option>
+                <option value="hybrid">hybrid (RRF)</option>
+                <option value="semantic">semantic (pgvector)</option>
+                <option value="lexical">lexical (FTS + trgm)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sjur">Jurisdiction</label>
+              <input id="sjur" type="text" placeholder="US-FED or US-CA" />
+            </div>
+            <div class="field">
+              <label for="slimit">Limit</label>
+              <input id="slimit" type="number" min="1" max="50" value="5" />
+            </div>
+          </div>
+        </div>
+        <div class="actions" style="margin-top: 4px;">
+          <button type="submit" class="primary">Search Legal Evidence</button>
+          <span id="search-meta" class="mono" style="align-self: center; color: var(--muted);"></span>
+        </div>
+      </form>
+      <div id="search-results"></div>
+    </section>
+  </div>
+
+  <script>
+    const PRESETS = {
+      openai: { url: "https://api.openai.com/v1", model: "text-embedding-3-small", dim: 1536 },
+      gemini: { url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-embedding-001", dim: 3072 },
+      openrouter: { url: "https://openrouter.ai/api/v1", model: "openai/text-embedding-3-small", dim: 1536 },
+      voyage: { url: "https://api.voyageai.com/v1", model: "voyage-law-2", dim: 1024 },
+      ollama: { url: "http://localhost:11434/v1", model: "nomic-embed-text", dim: 768 },
+    };
+
+    function applyPreset(name) {
+      const p = PRESETS[name];
+      if (!p) return;
+      document.getElementById("api_base_url").value = p.url;
+      document.getElementById("model_name").value = p.model;
+      document.getElementById("dimensions").value = p.dim || "";
+    }
+
+    function toggleKey() {
+      const inp = document.getElementById("api_key");
+      inp.type = inp.type === "password" ? "text" : "password";
+    }
+
+    function showBox(id, kind, text) {
+      const el = document.getElementById(id);
+      el.className = "status-box " + kind;
+      el.textContent = text;
+    }
+
+    function authHeaders() {
+      const h = { "Content-Type": "application/json" };
+      const tok = document.getElementById("admin_token").value.trim();
+      if (tok) h["X-Admin-Token"] = tok;
+      return h;
+    }
+
+    function buildConfigPayload() {
+      const rawKey = document.getElementById("api_key").value;
+      const rawDim = document.getElementById("dimensions").value.trim();
+      const payload = {
+        api_base_url: document.getElementById("api_base_url").value.trim(),
+        model_name: document.getElementById("model_name").value.trim(),
+        dimensions: rawDim ? parseInt(rawDim, 10) : null,
+        batch_size: parseInt(document.getElementById("batch_size").value || "32", 10),
+        timeout_seconds: parseFloat(document.getElementById("timeout_seconds").value || "60"),
+      };
+      if (rawKey.trim() !== "") {
+        payload.api_key = rawKey.trim();
+      }
+      return payload;
+    }
+
+    async function loadStatus() {
+      try {
+        const res = await fetch("/v1/embeddings/status");
+        const data = await res.json();
+        const cfg = data.config || {};
+        if (cfg.api_base_url && !document.getElementById("api_base_url").value) {
+          document.getElementById("api_base_url").value = cfg.api_base_url;
+        }
+        if (cfg.model_name && !document.getElementById("model_name").value) {
+          document.getElementById("model_name").value = cfg.model_name;
+        }
+        if (cfg.dimensions && !document.getElementById("dimensions").value) {
+          document.getElementById("dimensions").value = cfg.dimensions;
+        }
+        document.getElementById("batch_size").value = cfg.batch_size || 32;
+        document.getElementById("timeout_seconds").value = cfg.timeout_seconds || 60;
+
+        document.getElementById("key-status").textContent = cfg.has_api_key
+          ? `(saved: ${cfg.api_key_masked})`
+          : "(no key saved)";
+
+        const badge = document.getElementById("config-badge");
+        if (cfg.is_configured) {
+          badge.className = "badge ok";
+          badge.textContent = `Configured (${cfg.source}): ${cfg.model_name}`;
+        } else {
+          badge.className = "badge warn";
+          badge.textContent = "Not Configured (Lexical Fallback Active)";
+        }
+
+        document.getElementById("st-total").textContent = data.total_documents ?? 0;
+        document.getElementById("st-embedded").textContent = data.embedded_documents ?? 0;
+        document.getElementById("st-pending").textContent = data.pending_documents ?? 0;
+        document.getElementById("st-chunks").textContent = data.total_chunks ?? 0;
+        const pct = data.total_documents > 0
+          ? Math.round((data.embedded_documents / data.total_documents) * 100)
+          : 0;
+        document.getElementById("st-progress").style.width = pct + "%";
+        document.getElementById("st-model").textContent = data.active_model || "-";
+        document.getElementById("st-dim").textContent = data.active_dimensions || "auto";
+        document.getElementById("st-hnsw").textContent = data.hnsw_index_exists
+          ? `READY (${data.hnsw_index_name})`
+          : (data.hnsw_index_name ? `Pending (${data.hnsw_index_name})` : "Not created yet");
+      } catch (err) {
+        showBox("config-msg", "err", "Failed to load status: " + err);
+      }
+    }
+
+    async function testConfig() {
+      const btn = document.getElementById("btn-test");
+      btn.disabled = true;
+      showBox("config-msg", "info", "Testing external embedding endpoint...");
+      try {
+        const res = await fetch("/v1/config/embedding/test", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify(buildConfigPayload()),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          if (data.detected_dimensions) {
+            document.getElementById("dimensions").value = data.detected_dimensions;
+          }
+          showBox(
+            "config-msg",
+            "ok",
+            `Connection OK!\nEndpoint: ${data.endpoint_url}\nModel: ${data.model_name}\nDetected Dimensions: ${data.detected_dimensions}\nLatency: ${data.latency_ms} ms`
+          );
+        } else {
+          showBox("config-msg", "err", "Connection failed: " + (data.error || data.detail || JSON.stringify(data)));
+        }
+      } catch (err) {
+        showBox("config-msg", "err", "Request error: " + err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveConfig(ev) {
+      ev.preventDefault();
+      const btn = document.getElementById("btn-save");
+      btn.disabled = true;
+      showBox("config-msg", "info", "Saving embedding configuration...");
+      try {
+        const res = await fetch("/v1/config/embedding", {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify(buildConfigPayload()),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          document.getElementById("api_key").value = "";
+          showBox("config-msg", "ok", `Saved! Endpoint: ${data.endpoint_url} | Model: ${data.model_name} | Key: ${data.api_key_masked || '(none)'}`);
+          await loadStatus();
+        } else {
+          showBox("config-msg", "err", "Save failed: " + (data.detail || JSON.stringify(data)));
+        }
+      } catch (err) {
+        showBox("config-msg", "err", "Save error: " + err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function triggerBackfill() {
+      const btn = document.getElementById("btn-backfill");
+      btn.disabled = true;
+      showBox("backfill-msg", "info", "Starting background embedding backfill...");
+      try {
+        const limit = parseInt(document.getElementById("bf-limit").value || "0", 10);
+        const jurRaw = document.getElementById("bf-jurisdiction").value.trim();
+        const jurisdictions = jurRaw ? jurRaw.split(",").map(s => s.trim()).filter(Boolean) : null;
+        const res = await fetch("/v1/embeddings/backfill", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ limit, jurisdictions }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          showBox("backfill-msg", "ok", `Backfill ${data.status}: ${data.message || JSON.stringify(data)}`);
+          setTimeout(loadStatus, 1500);
+        } else {
+          showBox("backfill-msg", "err", "Backfill failed: " + (data.detail || JSON.stringify(data)));
+        }
+      } catch (err) {
+        showBox("backfill-msg", "err", "Error: " + err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runSearch(ev) {
+      ev.preventDefault();
+      const q = document.getElementById("sq").value.trim() || null;
+      const search_mode = document.getElementById("smode").value;
+      const jur = document.getElementById("sjur").value.trim();
+      const limit = parseInt(document.getElementById("slimit").value || "5", 10);
+      const body = {
+        q,
+        search_mode,
+        jurisdictions: jur ? jur.split(",").map(s => s.trim()).filter(Boolean) : null,
+        limit,
+      };
+      const meta = document.getElementById("search-meta");
+      const box = document.getElementById("search-results");
+      meta.textContent = "Searching...";
+      box.innerHTML = "";
+      try {
+        const res = await fetch("/v1/evidence/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          meta.textContent = "Error: " + (data.detail || res.status);
+          return;
+        }
+        meta.textContent = `${data.count} hits in ${data.elapsed_ms} ms`;
+        if (!data.items || data.items.length === 0) {
+          box.innerHTML = '<div class="result-item" style="color: var(--muted);">No matching legal documents found.</div>';
+          return;
+        }
+        box.innerHTML = data.items.map(item => `
+          <div class="result-item">
+            <div class="result-head">
+              <span class="result-cite">${escapeHtml(item.citation)} — ${escapeHtml(item.title)}</span>
+              <span class="result-meta">${escapeHtml(item.jurisdiction)} | ${escapeHtml(item.doc_type)} | ${escapeHtml(item.effective_or_decision_date)} | mode=${escapeHtml(item.retrieval_mode || 'lexical')} | score=${Number(item.relevance_score).toFixed(4)}</span>
+            </div>
+            <div class="result-snippet">${escapeHtml((item.snippet || item.summary || '').slice(0, 420))}</div>
+            <div style="margin-top: 6px;"><a class="result-link" href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener">${escapeHtml(item.source_url)}</a></div>
+          </div>
+        `).join("");
+      } catch (err) {
+        meta.textContent = "Request failed: " + err;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    loadStatus();
+  </script>
+</body>
+</html>

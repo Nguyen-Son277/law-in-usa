@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: law_in_usa_postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - random_page_cost=1.1
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-law_in_usa}
+      POSTGRES_USER: ${POSTGRES_USER:-law_usa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-law_usa_dev}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - law_in_usa_pgvector_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-law_usa} -d $${POSTGRES_DB:-law_in_usa}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    container_name: law_in_usa_api
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-law_usa}:${POSTGRES_PASSWORD:-law_usa_dev}@postgres:5432/${POSTGRES_DB:-law_in_usa}
+      EMBEDDING_API_BASE_URL: ${EMBEDDING_API_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    command: ["law-usa", "serve", "--host", "0.0.0.0", "--port", "8000"]
+
+  scheduler:
+    build: .
+    container_name: law_in_usa_scheduler
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-law_usa}:${POSTGRES_PASSWORD:-law_usa_dev}@postgres:5432/${POSTGRES_DB:-law_in_usa}
+      EMBEDDING_API_BASE_URL: ${EMBEDDING_API_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
+      GOVINFO_API_KEY: ${GOVINFO_API_KEY:-}
+      OPENSTATES_API_KEY: ${OPENSTATES_API_KEY:-}
+      DATA_CACHE_DIR: /app/data/cache
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - law_in_usa_cache:/app/data/cache
+    command:
+      [
+        "law-usa",
+        "schedule",
+        "--cron",
+        "${SCHEDULE_CRON:-0 2 * * *}",
+        "--tz",
+        "${SCHEDULE_TZ:-Asia/Ho_Chi_Minh}",
+        "--scope",
+        "all",
+        "--limit-per-source",
+        "${SCHEDULE_LIMIT_PER_SOURCE:-25}",
+        "--embed-after-collect",
+      ]
+
+volumes:
+  law_in_usa_pgvector_data:
+  law_in_usa_cache:
