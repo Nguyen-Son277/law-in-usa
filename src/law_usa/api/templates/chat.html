@@ -577,6 +577,7 @@
         <span id="pill-llm" class="pill warn">LLM: checking...</span>
         <span id="pill-corpus" class="pill">Corpus: ...</span>
         <span id="pill-embed" class="pill">Vector: ...</span>
+        <span id="pill-firecrawl" class="pill">Firecrawl: ...</span>
       </div>
     </header>
 
@@ -606,6 +607,11 @@
           <label class="toggle" title="Tắt để chỉ kiểm tra bằng chứng gốc từ PostgreSQL mà không gọi Chat LLM">
             <input id="use-llm" type="checkbox" checked />
             Chat LLM (.env)
+          </label>
+
+          <label class="toggle" title="Khi PostgreSQL thiếu bằng chứng cho một bang/chủ đề, tìm tức thì qua Firecrawl từ nguồn pháp lý chính thống và lưu vào PostgreSQL">
+            <input id="use-firecrawl" type="checkbox" checked />
+            Bổ sung Firecrawl
           </label>
 
           <button type="button" onclick="resetChat()" style="margin-left: auto; cursor: pointer;">Hội thoại mới</button>
@@ -771,6 +777,18 @@
           pillEmbed.className = "pill";
           pillEmbed.textContent = "pgvector: lexical only";
         }
+        const pillFc = document.getElementById("pill-firecrawl");
+        const fcBox = document.getElementById("use-firecrawl");
+        if (data.firecrawl_enabled) {
+          pillFc.className = "pill ok";
+          pillFc.textContent = "Firecrawl: ON";
+          fcBox.disabled = false;
+        } else {
+          pillFc.className = "pill";
+          pillFc.textContent = data.firecrawl_configured ? "Firecrawl: disabled" : "Firecrawl: OFF (chưa có key)";
+          fcBox.checked = false;
+          fcBox.disabled = true;
+        }
       } catch (err) {
         document.getElementById("pill-llm").className = "pill err";
         document.getElementById("pill-llm").textContent = "API error";
@@ -835,6 +853,7 @@
         doc_types: docTypeVal ? [docTypeVal] : null,
         search_mode: document.getElementById("search-mode").value,
         use_llm: document.getElementById("use-llm").checked,
+        use_firecrawl: document.getElementById("use-firecrawl").checked,
       };
 
       try {
@@ -925,6 +944,13 @@
         ? `<div class="llm-warning"><strong>Chat LLM fallback:</strong> ${escapeHtml(brief.llm_error)}</div>`
         : "";
 
+      const fcBadge = brief.firecrawl_used
+        ? `<span class="audit-badge ${brief.firecrawl_added_count > 0 ? "ok" : ""}">Firecrawl: +${Number(brief.firecrawl_added_count || 0)} nguồn (${Number(brief.firecrawl_new_documents || 0)} mới lưu vào PostgreSQL)</span>`
+        : "";
+      const gapHtml = (brief.evidence_gaps && brief.evidence_gaps.length)
+        ? `<div class="llm-warning"><strong>Thiếu bằng chứng trong DB cho:</strong> ${escapeHtml(brief.evidence_gaps.join(", "))}${brief.firecrawl_used ? " → đã tìm bổ sung qua Firecrawl" : " (bật Firecrawl để tự bổ sung)"}${brief.firecrawl_errors && brief.firecrawl_errors.length ? `<br/><small>${escapeHtml(brief.firecrawl_errors.slice(0, 2).join(" | "))}</small>` : ""}</div>`
+        : "";
+
       const plan = brief.research_plan;
       const planHtml = plan ? `
         <details class="plan-details" onclick="event.stopPropagation()">
@@ -934,6 +960,8 @@
             ${plan.secondary_queries?.length ? `<div><strong>Sub-queries:</strong> ${escapeHtml(plan.secondary_queries.join(" | "))}</div>` : ""}
             <div><strong>Jurisdictions:</strong> ${escapeHtml((brief.jurisdictions_analyzed || []).join(", "))}</div>
             ${plan.extracted_citations?.length ? `<div><strong>Extracted Citations:</strong> ${escapeHtml(plan.extracted_citations.join(", "))}</div>` : ""}
+            ${plan.suggested_citations?.length ? `<div><strong>Suggested Federal Citations:</strong> ${escapeHtml(plan.suggested_citations.join(", "))}${brief.suggested_citations_fetched?.length ? ` (verified: ${escapeHtml(brief.suggested_citations_fetched.join(", "))})` : ""}</div>` : ""}
+            ${brief.firecrawl_queries?.length ? `<div><strong>Firecrawl Queries:</strong> ${escapeHtml(brief.firecrawl_queries.join(" | "))}</div>` : ""}
             ${brief.cross_referenced_authorities?.length ? `<div><strong>Cross-Referenced:</strong> ${escapeHtml(brief.cross_referenced_authorities.join(", "))}</div>` : ""}
           </div>
         </details>
@@ -942,10 +970,12 @@
       el.innerHTML = `
         <div class="msg-body">${renderedHtml}</div>
         ${llmWarnHtml}
+        ${gapHtml}
         <div class="audit-strip">
           ${auditBadge}
           ${modeBadge}
           ${synBadge}
+          ${fcBadge}
           <span>${escapeHtml(timeStr)}</span>
         </div>
         ${planHtml}
@@ -1002,7 +1032,7 @@
           <article id="${cardId}" class="ev-card">
             <div class="ev-top">
               <span class="ev-handle">${escapeHtml(e.handle)}</span>
-              <span class="ev-group">${escapeHtml(e.authority_group)}</span>
+              <span class="ev-group">${escapeHtml(e.authority_group)}${e.retrieval_mode === "firecrawl" ? ' · <span style="color:#fcd34d;">Firecrawl live</span>' : ""}</span>
             </div>
             <div class="ev-cite">${escapeHtml(e.citation)} — ${escapeHtml(e.title)}</div>
             <div class="ev-meta">

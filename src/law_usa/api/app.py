@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import io
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -33,11 +36,22 @@ from law_usa.embeddings.config_store import (
     EmbeddingProviderConfig,
 )
 from law_usa.embeddings.indexer import (
+    BackfillProgress,
     EmbeddingIndexer,
     EmbeddingStatusReport,
     ensure_hnsw_index_async,
 )
-from law_usa.models import DocType
+from law_usa.db.repository import AsyncLegalDocumentRepository
+from law_usa.models import DocType, NormalizedLegalDocument
+from law_usa.sources.firecrawl import (
+    FirecrawlConfig,
+    FirecrawlConfigPublic,
+    FirecrawlConfigStore,
+    FirecrawlConfigUpdate,
+    FirecrawlConnectionTestResult,
+    FirecrawlLegalSearchClient,
+    clear_firecrawl_cache,
+)
 from law_usa.retrieval.retriever import (
     DEFAULT_STATEMENT_TIMEOUT_MS,
     AsyncLegalEvidenceRetriever,
@@ -77,6 +91,7 @@ class AnalyzeLegalRequest(BaseModel):
     max_tokens: int = Field(default=3500, ge=500, le=16000)
     per_branch_limit: int = Field(default=6, ge=1, le=20)
     use_llm: bool = True
+    use_firecrawl: bool = True
 
 
 class AIStatusResponse(BaseModel):
@@ -91,6 +106,8 @@ class AIStatusResponse(BaseModel):
     total_documents: int = 0
     states_represented: int = 0
     total_states: int = 50
+    firecrawl_configured: bool = False
+    firecrawl_enabled: bool = False
 
 
 class EmbeddingBackfillRequest(BaseModel):
@@ -101,6 +118,46 @@ class EmbeddingBackfillRequest(BaseModel):
     jurisdictions: list[str] | None = None
     doc_types: list[DocType] | None = None
     wait: bool = False
+    priority_order: bool = True
+    concurrency: int = Field(default=1, ge=1, le=6)
+    resilient: bool | None = None  # default: True for background jobs, False when wait=True
+    max_consecutive_failures: int = Field(default=8, ge=1, le=100)
+
+
+MAX_IMPORT_ITEMS = 500
+MAX_IMPORT_BODY_BYTES = 128 * 1024 * 1024
+
+
+class DocumentImportResponse(BaseModel):
+    """Result of an authenticated bulk document import batch."""
+
+    received: int = 0
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    rejected: int = 0
+    errors: list[str] = Field(default_factory=list)
+    analyzed: bool = False
+    total_documents: int | None = None
+
+
+def _decode_import_body(raw: bytes, content_encoding: str) -> Any:
+    encoding = (content_encoding or "").strip().lower()
+    data = raw
+    if encoding in ("gzip", "x-gzip") or raw[:2] == b"\x1f\x8b":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                data = gz.read(MAX_IMPORT_BODY_BYTES + 1)
+        except (OSError, EOFError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid gzip body: {exc}") from exc
+        if len(data) > MAX_IMPORT_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Decompressed import body too large")
+    elif encoding not in ("", "identity"):
+        raise HTTPException(status_code=415, detail=f"Unsupported Content-Encoding: {encoding}")
+    try:
+        return json.loads(data)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
 
 
 class EmbeddingBackfillTriggerResponse(BaseModel):
@@ -158,6 +215,7 @@ def create_app(
     resolved_settings = settings or get_settings()
     owns_pool = async_pool is None
     config_store = EmbeddingConfigStore(resolved_settings)
+    firecrawl_store = FirecrawlConfigStore(resolved_settings)
     packer = EvidencePacker()
 
     def _make_retriever(pool: AsyncConnectionPool) -> AsyncLegalEvidenceRetriever:
@@ -188,6 +246,9 @@ def create_app(
             )
             if bg_task is not None and not bg_task.done():
                 bg_task.cancel()
+            for embed_task in list(getattr(fastapi_app.state, "embed_tasks", set())):
+                if not embed_task.done():
+                    embed_task.cancel()
             if owns_pool and getattr(fastapi_app.state, "pool", None) is not None:
                 await fastapi_app.state.pool.close()
                 fastapi_app.state.pool = None
@@ -208,6 +269,37 @@ def create_app(
         _make_retriever(async_pool) if async_pool is not None else None
     )
     fastapi_app.state.backfill_task = None
+    fastapi_app.state.backfill_progress = None
+    fastapi_app.state.embed_tasks = set()
+
+    def _make_embed_scheduler(app_state: Any, pool: AsyncConnectionPool) -> Any:
+        """Return a fire-and-forget scheduler that embeds freshly fetched documents."""
+
+        def _schedule(document_ids: list[int]) -> None:
+            if not document_ids:
+                return
+            indexer = EmbeddingIndexer(
+                resolved_settings,
+                config_store=config_store,
+                client=embedding_client,
+            )
+
+            async def _run() -> None:
+                try:
+                    await indexer.embed_document_ids_async(pool, document_ids)
+                except Exception as exc:
+                    logger.warning("Auto-embedding of fetched documents failed: %s", exc)
+                finally:
+                    retriever = getattr(app_state, "retriever", None)
+                    if retriever is not None:
+                        retriever.invalidate_embedding_cache()
+
+            task = asyncio.create_task(_run())
+            tasks: set[asyncio.Task[Any]] = app_state.embed_tasks
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+        return _schedule
 
     async def _ensure_pool(request: Request) -> AsyncConnectionPool:
         pool: AsyncConnectionPool | None = getattr(request.app.state, "pool", None)
@@ -303,9 +395,10 @@ def create_app(
             config_store=config_store,
             client=embedding_client,
         )
-        cov, emb = await asyncio.gather(
+        cov, emb, fc_cfg = await asyncio.gather(
             retriever.get_coverage_stats(),
             indexer.get_status_async(pool),
+            firecrawl_store.get_async(pool),
         )
         llm_base = (resolved_settings.llm_api_base_url or "").strip().rstrip("/")
         llm_model = (resolved_settings.llm_model or "").strip()
@@ -319,14 +412,23 @@ def create_app(
             total_documents=cov.total_documents,
             states_represented=cov.states_represented,
             total_states=cov.total_states,
+            firecrawl_configured=fc_cfg.is_configured,
+            firecrawl_enabled=fc_cfg.is_active,
         )
 
     @fastapi_app.post("/v1/ai/analyze", response_model=LegalAnalysisBrief)
     async def analyze_legal_question(
         body: AnalyzeLegalRequest,
+        request: Request,
         retriever: AsyncLegalEvidenceRetriever = Depends(get_retriever),
     ) -> LegalAnalysisBrief:
-        agent = LegalAnalystAgent(retriever, settings=resolved_settings)
+        pool = await _ensure_pool(request)
+        agent = LegalAnalystAgent(
+            retriever,
+            settings=resolved_settings,
+            firecrawl_config_store=firecrawl_store,
+            embed_scheduler=_make_embed_scheduler(request.app.state, pool),
+        )
         try:
             return await agent.analyze(
                 body.question,
@@ -338,9 +440,118 @@ def create_app(
                 per_branch_limit=body.per_branch_limit,
                 history=body.history,
                 use_llm=body.use_llm,
+                use_firecrawl=body.use_firecrawl,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @fastapi_app.get("/v1/config/firecrawl", response_model=FirecrawlConfigPublic)
+    async def get_firecrawl_config(request: Request) -> FirecrawlConfigPublic:
+        pool = await _ensure_pool(request)
+        cfg = await firecrawl_store.get_async(pool)
+        return cfg.to_public()
+
+    @fastapi_app.put("/v1/config/firecrawl", response_model=FirecrawlConfigPublic)
+    async def update_firecrawl_config(
+        update: FirecrawlConfigUpdate,
+        request: Request,
+    ) -> FirecrawlConfigPublic:
+        _enforce_admin_access(request, resolved_settings)
+        pool = await _ensure_pool(request)
+        saved = await firecrawl_store.save_async(pool, update)
+        clear_firecrawl_cache()
+        return saved.to_public()
+
+    @fastapi_app.post(
+        "/v1/config/firecrawl/test",
+        response_model=FirecrawlConnectionTestResult,
+    )
+    async def test_firecrawl_config(
+        request: Request,
+        candidate: FirecrawlConfigUpdate | None = None,
+    ) -> FirecrawlConnectionTestResult:
+        _enforce_admin_access(request, resolved_settings)
+        pool = await _ensure_pool(request)
+        saved = await firecrawl_store.get_async(pool)
+        if candidate is not None:
+            resolved_key = (
+                candidate.api_key
+                if candidate.api_key is not None
+                else (saved.api_key if saved.api_base_url == candidate.api_base_url else "")
+            )
+            probe = FirecrawlConfig(
+                enabled=True,
+                api_base_url=candidate.api_base_url,
+                api_key=resolved_key or "",
+                allowed_domains=list(candidate.allowed_domains or []),
+                max_results=candidate.max_results,
+                timeout_seconds=candidate.timeout_seconds,
+                source="database",
+            )
+        else:
+            probe = saved.model_copy(update={"enabled": True})
+        if not probe.is_configured:
+            return FirecrawlConnectionTestResult(
+                ok=False,
+                endpoint=probe.api_base_url,
+                error="Firecrawl API key is required for Firecrawl Cloud (https://api.firecrawl.dev).",
+            )
+        return await FirecrawlLegalSearchClient(probe).atest_connection()
+
+    @fastapi_app.post(
+        "/v1/admin/documents/import", response_model=DocumentImportResponse
+    )
+    async def import_documents(request: Request) -> DocumentImportResponse:
+        """Idempotently upsert a batch of normalized documents (bulk corpus sync)."""
+        _enforce_admin_access(request, resolved_settings)
+        raw = await request.body()
+        if len(raw) > MAX_IMPORT_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Import body too large")
+        payload = _decode_import_body(raw, request.headers.get("Content-Encoding", ""))
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise HTTPException(
+                status_code=422, detail="Body must be a JSON object with an 'items' array"
+            )
+        raw_items: list[Any] = payload["items"]
+        if len(raw_items) > MAX_IMPORT_ITEMS:
+            raise HTTPException(
+                status_code=413,
+                detail=f"At most {MAX_IMPORT_ITEMS} documents per import request",
+            )
+        run_analyze = bool(payload.get("run_analyze", False))
+
+        docs: list[NormalizedLegalDocument] = []
+        errors: list[str] = []
+        rejected = 0
+        for idx, item in enumerate(raw_items):
+            try:
+                docs.append(NormalizedLegalDocument.model_validate(item))
+            except (ValidationError, ValueError, TypeError) as exc:
+                rejected += 1
+                if len(errors) < 20:
+                    ident = item.get("canonical_id") if isinstance(item, dict) else None
+                    errors.append(f"item {idx} ({ident}): {str(exc)[:300]}")
+
+        pool = await _ensure_pool(request)
+        repo = AsyncLegalDocumentRepository(pool)
+        stats = await repo.upsert_batch(docs)
+        total_docs: int | None = None
+        if run_analyze:
+            await repo.analyze_legal_documents()
+            async with pool.connection() as conn:
+                cur = await conn.execute("SELECT COUNT(*) FROM legal_documents")
+                row = await cur.fetchone()
+                total_docs = int(row[0]) if row else None
+        return DocumentImportResponse(
+            received=len(raw_items),
+            inserted=stats.inserted,
+            updated=stats.updated,
+            unchanged=stats.unchanged,
+            rejected=rejected,
+            errors=errors,
+            analyzed=run_analyze,
+            total_documents=total_docs,
+        )
 
     @fastapi_app.get(
         "/v1/config/embedding", response_model=EmbeddingConfigPublic
@@ -415,7 +626,13 @@ def create_app(
             config_store=config_store,
             client=embedding_client,
         )
-        return await indexer.get_status_async(pool)
+        report = await indexer.get_status_async(pool)
+        progress: BackfillProgress | None = getattr(
+            request.app.state, "backfill_progress", None
+        )
+        if progress is not None:
+            report.background_job = progress.model_copy()
+        return report
 
     @fastapi_app.post(
         "/v1/embeddings/backfill",
@@ -461,6 +678,10 @@ def create_app(
                 doc_batch_size=body.doc_batch_size,
                 jurisdictions=body.jurisdictions,
                 doc_types=body.doc_types,
+                priority_order=body.priority_order,
+                concurrency=body.concurrency,
+                resilient=bool(body.resilient) if body.resilient is not None else False,
+                max_consecutive_failures=body.max_consecutive_failures,
             )
             retriever.invalidate_embedding_cache()
             return EmbeddingBackfillTriggerResponse(
@@ -471,6 +692,9 @@ def create_app(
                 hnsw_index_name=report.hnsw_index_name,
             )
 
+        progress = BackfillProgress(priority_order=body.priority_order, status="starting")
+        request.app.state.backfill_progress = progress
+
         async def _bg_run() -> None:
             try:
                 await indexer.backfill_async(
@@ -479,7 +703,14 @@ def create_app(
                     doc_batch_size=body.doc_batch_size,
                     jurisdictions=body.jurisdictions,
                     doc_types=body.doc_types,
+                    priority_order=body.priority_order,
+                    concurrency=body.concurrency,
+                    resilient=body.resilient if body.resilient is not None else True,
+                    max_consecutive_failures=body.max_consecutive_failures,
+                    progress=progress,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.exception("Background embedding backfill failed: %s", exc)
             finally:

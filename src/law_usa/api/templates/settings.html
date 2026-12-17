@@ -221,7 +221,66 @@
     </div>
 
     <section class="card">
-      <h2>3. Hybrid Search Playground (<code>/v1/evidence/search</code>)</h2>
+      <h2>3. Firecrawl Instant Legal Search Fallback</h2>
+      <p class="subtitle">When PostgreSQL lacks evidence for a jurisdiction/topic, the Q&amp;A agent searches the web via the Firecrawl Search API, keeps only authoritative legal domains, saves the pages into <code>legal_documents</code> (<code>source_name=firecrawl_search</code>) and answers immediately. Uses the Admin Token field above for saving/testing.</p>
+
+      <div class="presets">
+        <button type="button" class="preset-btn" onclick="applyFirecrawlPreset('cloud')">Firecrawl Cloud</button>
+        <button type="button" class="preset-btn" onclick="applyFirecrawlPreset('self')">Self-Hosted</button>
+        <span id="fc-badge" class="badge warn" style="margin-left: auto;">Checking...</span>
+      </div>
+
+      <form id="firecrawl-form" onsubmit="saveFirecrawl(event)">
+        <div class="row-2">
+          <div class="field">
+            <label for="fc_base_url">API Base URL</label>
+            <input id="fc_base_url" type="url" required placeholder="https://api.firecrawl.dev" />
+            <div class="hint">Requests go to <code>{base}/v2/search</code> (auto-fallback to <code>/v1/search</code> for older self-hosted instances).</div>
+          </div>
+          <div class="field">
+            <label for="fc_api_key">API Key <span id="fc-key-status" class="mono" style="color: var(--muted); font-weight: 400;"></span></label>
+            <div class="input-wrap">
+              <input id="fc_api_key" type="password" autocomplete="off" placeholder="fc-... (leave blank to keep saved key)" />
+              <button type="button" class="secondary" onclick="toggleFcKey()">Show</button>
+            </div>
+            <div class="hint">Stored in PostgreSQL <code>firecrawl_config</code>; always masked on read. Or set <code>FIRECRAWL_API_KEY</code> env var.</div>
+          </div>
+        </div>
+
+        <div class="row-3">
+          <div class="field">
+            <label for="fc_enabled">Enabled</label>
+            <select id="fc_enabled">
+              <option value="true">ON</option>
+              <option value="false">OFF</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fc_max_results">Max Results / query</label>
+            <input id="fc_max_results" type="number" min="1" max="10" value="3" />
+          </div>
+          <div class="field">
+            <label for="fc_timeout">Timeout (s)</label>
+            <input id="fc_timeout" type="number" min="5" max="120" step="1" value="20" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="fc_domains">Allowed Legal Domains (comma-separated; blank = built-in authoritative list)</label>
+          <input id="fc_domains" type="text" placeholder="*.gov, *.us, law.cornell.edu, law.justia.com, public.law, ..." />
+          <div class="hint" id="fc-effective-domains"></div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="secondary" id="btn-fc-test" onclick="testFirecrawl()">Test Firecrawl Search</button>
+          <button type="submit" class="primary" id="btn-fc-save">Save Firecrawl Config</button>
+        </div>
+        <div id="fc-msg" class="status-box"></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>4. Hybrid Search Playground (<code>/v1/evidence/search</code>)</h2>
       <p class="subtitle">Compare <code>auto</code>, <code>lexical</code>, <code>semantic</code>, and <code>hybrid</code> (Reciprocal Rank Fusion) retrieval live against PostgreSQL.</p>
 
       <form onsubmit="runSearch(event)">
@@ -353,6 +412,11 @@
         document.getElementById("st-hnsw").textContent = data.hnsw_index_exists
           ? `READY (${data.hnsw_index_name})`
           : (data.hnsw_index_name ? `Pending (${data.hnsw_index_name})` : "Not created yet");
+        const bg = data.background_job;
+        if (bg && bg.status && bg.status !== "idle") {
+          const kind = bg.status === "running" || bg.status === "starting" ? "info" : (bg.status === "completed" ? "ok" : "err");
+          showBox("backfill-msg", kind, `Background backfill ${bg.status}: ${bg.docs_processed} docs / ${bg.chunks_upserted} chunks this run` + (bg.current_tier ? ` | tier: ${bg.current_tier}` : "") + (bg.batches_failed ? ` | failed batches: ${bg.batches_failed}` : "") + (bg.last_error ? `\nLast error: ${bg.last_error}` : ""));
+        }
       } catch (err) {
         showBox("config-msg", "err", "Failed to load status: " + err);
       }
@@ -425,7 +489,7 @@
         const res = await fetch("/v1/embeddings/backfill", {
           method: "POST",
           headers: authHeaders(),
-          body: JSON.stringify({ limit, jurisdictions }),
+          body: JSON.stringify({ limit, jurisdictions, priority_order: true }),
         });
         const data = await res.json();
         if (res.ok) {
@@ -496,7 +560,112 @@
         .replace(/"/g, "&quot;");
     }
 
+    function applyFirecrawlPreset(kind) {
+      const inp = document.getElementById("fc_base_url");
+      inp.value = kind === "cloud" ? "https://api.firecrawl.dev" : "http://localhost:3002";
+    }
+
+    function toggleFcKey() {
+      const inp = document.getElementById("fc_api_key");
+      inp.type = inp.type === "password" ? "text" : "password";
+    }
+
+    function buildFirecrawlPayload() {
+      const rawKey = document.getElementById("fc_api_key").value.trim();
+      const domainsRaw = document.getElementById("fc_domains").value.trim();
+      const payload = {
+        enabled: document.getElementById("fc_enabled").value === "true",
+        api_base_url: document.getElementById("fc_base_url").value.trim() || "https://api.firecrawl.dev",
+        allowed_domains: domainsRaw ? domainsRaw.split(",").map(s => s.trim()).filter(Boolean) : [],
+        max_results: parseInt(document.getElementById("fc_max_results").value || "3", 10),
+        timeout_seconds: parseFloat(document.getElementById("fc_timeout").value || "20"),
+      };
+      if (rawKey !== "") payload.api_key = rawKey;
+      return payload;
+    }
+
+    async function loadFirecrawl() {
+      try {
+        const res = await fetch("/v1/config/firecrawl");
+        const cfg = await res.json();
+        if (!res.ok) throw new Error(cfg.detail || res.status);
+        document.getElementById("fc_base_url").value = cfg.api_base_url || "https://api.firecrawl.dev";
+        document.getElementById("fc_enabled").value = cfg.enabled ? "true" : "false";
+        document.getElementById("fc_max_results").value = cfg.max_results || 3;
+        document.getElementById("fc_timeout").value = cfg.timeout_seconds || 20;
+        document.getElementById("fc_domains").value = (cfg.allowed_domains || []).join(", ");
+        document.getElementById("fc-effective-domains").textContent =
+          "Effective allow-list: " + (cfg.effective_allowed_domains || []).map(d => (d.includes(".") ? d : "*." + d)).join(", ");
+        document.getElementById("fc-key-status").textContent = cfg.has_api_key
+          ? `(saved: ${cfg.api_key_masked})`
+          : "(no key saved)";
+        const badge = document.getElementById("fc-badge");
+        if (cfg.is_active) {
+          badge.className = "badge ok";
+          badge.textContent = `Firecrawl ON (${cfg.source})`;
+        } else if (cfg.is_configured) {
+          badge.className = "badge warn";
+          badge.textContent = "Firecrawl configured but disabled";
+        } else {
+          badge.className = "badge warn";
+          badge.textContent = "Firecrawl OFF (no API key)";
+        }
+      } catch (err) {
+        showBox("fc-msg", "err", "Failed to load Firecrawl config: " + err);
+      }
+    }
+
+    async function testFirecrawl() {
+      const btn = document.getElementById("btn-fc-test");
+      btn.disabled = true;
+      showBox("fc-msg", "info", "Running a test Firecrawl search (no page scraping)...");
+      try {
+        const res = await fetch("/v1/config/firecrawl/test", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify(buildFirecrawlPayload()),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          showBox("fc-msg", "ok", `Firecrawl OK (${data.latency_ms} ms) via ${data.endpoint}\nResults: ${data.total_results}, accepted by legal-domain filter: ${data.accepted_results}\n${(data.sample_urls || []).join("\n")}`);
+        } else {
+          showBox("fc-msg", "err", "Firecrawl test failed: " + (data.error || data.detail || JSON.stringify(data)));
+        }
+      } catch (err) {
+        showBox("fc-msg", "err", "Request error: " + err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveFirecrawl(ev) {
+      ev.preventDefault();
+      const btn = document.getElementById("btn-fc-save");
+      btn.disabled = true;
+      showBox("fc-msg", "info", "Saving Firecrawl configuration...");
+      try {
+        const res = await fetch("/v1/config/firecrawl", {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify(buildFirecrawlPayload()),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          document.getElementById("fc_api_key").value = "";
+          showBox("fc-msg", "ok", `Saved! ${data.api_base_url} | Key: ${data.api_key_masked || "(none)"} | Active: ${data.is_active}`);
+          await loadFirecrawl();
+        } else {
+          showBox("fc-msg", "err", "Save failed: " + (data.detail ? JSON.stringify(data.detail) : JSON.stringify(data)));
+        }
+      } catch (err) {
+        showBox("fc-msg", "err", "Save error: " + err);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     loadStatus();
+    loadFirecrawl();
   </script>
 </body>
 </html>

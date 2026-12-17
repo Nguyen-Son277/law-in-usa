@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -94,6 +95,22 @@ async def ensure_hnsw_index_async(
     return hnsw_index_name(model_name, dimensions)
 
 
+class BackfillProgress(BaseModel):
+    """Live in-memory progress of a running background backfill (served by /v1/embeddings/status)."""
+
+    job_id: str | None = None
+    status: str = "idle"
+    priority_order: bool = True
+    docs_processed: int = 0
+    chunks_upserted: int = 0
+    batches_failed: int = 0
+    skipped_documents: int = 0
+    current_tier: str | None = None
+    last_error: str | None = None
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class EmbeddingJobSummary(BaseModel):
     """Recorded embedding backfill job summary."""
 
@@ -134,6 +151,7 @@ class EmbeddingStatusReport(BaseModel):
     hnsw_index_name: str | None = None
     hnsw_index_exists: bool = False
     latest_jobs: list[EmbeddingJobSummary] = Field(default_factory=list)
+    background_job: BackfillProgress | None = None
 
 
 _CREATE_JOB_SQL = """
@@ -191,11 +209,26 @@ ON CONFLICT (document_id, embedding_model, chunk_index) DO UPDATE SET
 """.strip()
 
 
+_PRIORITY_ORDER_SQL = (
+    "(CASE d.doc_type WHEN 'federal_law' THEN 0 WHEN 'case' THEN 1 ELSE 2 END) ASC, "
+    "d.effective_or_decision_date DESC, d.id ASC"
+)
+
+
 def _build_pending_docs_sql(
     *,
     jurisdictions: list[str] | None = None,
     doc_types: list[DocType] | None = None,
+    priority_order: bool = False,
+    document_ids: list[int] | None = None,
+    exclude_ids: bool = False,
 ) -> tuple[str, dict[str, Any]]:
+    """Build the pending-docs query.
+
+    ``priority_order`` embeds federal statutes/regulations first, then cases, then state law
+    (newest first within each tier). Candidate ids are selected before detoasting content_text.
+    ``exclude_ids`` adds ``d.id <> ALL(%(skip_ids)s)`` so permanently failing docs can be skipped.
+    """
     conditions = [
         """NOT EXISTS (
             SELECT 1 FROM legal_document_chunks c
@@ -212,14 +245,26 @@ def _build_pending_docs_sql(
     if doc_types:
         conditions.append("d.doc_type = ANY(%(doc_types)s)")
         params["doc_types"] = [str(dt) for dt in doc_types]
+    if document_ids is not None:
+        conditions.append("d.id = ANY(%(document_ids)s)")
+        params["document_ids"] = [int(i) for i in document_ids]
+    if exclude_ids:
+        conditions.append("d.id <> ALL(%(skip_ids)s)")
 
     where_clause = " AND ".join(conditions)
+    order_clause = _PRIORITY_ORDER_SQL if priority_order else "d.id ASC"
     sql_stmt = f"""
+    WITH picked AS (
+        SELECT d.id
+        FROM legal_documents d
+        WHERE {where_clause}
+        ORDER BY {order_clause}
+        LIMIT %(batch_limit)s
+    )
     SELECT d.id, d.jurisdiction, d.citation, d.title, d.content_text, d.content_hash
-    FROM legal_documents d
-    WHERE {where_clause}
-    ORDER BY d.id ASC
-    LIMIT %(batch_limit)s
+    FROM picked p
+    JOIN legal_documents d ON d.id = p.id
+    ORDER BY {order_clause}
     """.strip()
     return sql_stmt, params
 
@@ -451,6 +496,81 @@ class EmbeddingIndexer:
             latest_jobs=jobs,
         )
 
+    async def _embed_rows(
+        self,
+        client: ExternalEmbeddingClient,
+        rows: Sequence[Sequence[Any]],
+        *,
+        model_name: str,
+        concurrency: int,
+    ) -> tuple[list[dict[str, Any]], list[int], int | None]:
+        """Chunk rows and embed all chunk texts (optionally in concurrent slices)."""
+        chunk_records: list[dict[str, Any]] = []
+        batch_doc_ids: list[int] = []
+        for row in rows:
+            doc_id = int(row[0])
+            batch_doc_ids.append(doc_id)
+            doc_chunks = chunk_legal_document(
+                jurisdiction=str(row[1]),
+                citation=str(row[2]),
+                title=str(row[3]),
+                content_text=str(row[4]),
+                max_chars=self._max_chars,
+                overlap_chars=self._overlap,
+                max_chunks=self._max_chunks,
+            )
+            for ch in doc_chunks:
+                chunk_records.append(
+                    {
+                        "document_id": doc_id,
+                        "chunk_index": ch.chunk_index,
+                        "chunk_text": ch.chunk_text,
+                        "char_start": ch.char_start,
+                        "char_end": ch.char_end,
+                        "content_hash": str(row[5]),
+                        "embedding_model": model_name,
+                    }
+                )
+        if not chunk_records:
+            return [], batch_doc_ids, None
+
+        texts = [rec["chunk_text"] for rec in chunk_records]
+        slices = max(1, min(int(concurrency), 6, len(texts)))
+        if slices == 1:
+            vectors = await client.aembed_texts(texts)
+        else:
+            step = math.ceil(len(texts) / slices)
+            parts = [texts[i : i + step] for i in range(0, len(texts), step)]
+            results = await asyncio.gather(*(client.aembed_texts(part) for part in parts))
+            vectors = [vec for part_vecs in results for vec in part_vecs]
+        if len(vectors) != len(chunk_records):
+            raise ExternalEmbeddingError(
+                f"Embedding provider returned {len(vectors)} vectors for {len(chunk_records)} chunks"
+            )
+        detected_dim = len(vectors[0])
+        for rec, vec in zip(chunk_records, vectors, strict=True):
+            if len(vec) != detected_dim:
+                raise ExternalEmbeddingError("Inconsistent embedding dimensions within batch")
+            rec["embedding_dim"] = detected_dim
+            rec["embedding"] = format_pgvector_literal(vec)
+        return chunk_records, batch_doc_ids, detected_dim
+
+    async def _store_chunks(
+        self,
+        pool: AsyncConnectionPool,
+        chunk_records: list[dict[str, Any]],
+        batch_doc_ids: list[int],
+        model_name: str,
+    ) -> None:
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    _DELETE_STALE_CHUNKS_SQL,
+                    {"doc_ids": batch_doc_ids, "embedding_model": model_name},
+                )
+                async with conn.cursor() as cur:
+                    await cur.executemany(_INSERT_CHUNK_SQL, chunk_records)
+
     async def backfill_async(
         self,
         pool: AsyncConnectionPool,
@@ -459,8 +579,26 @@ class EmbeddingIndexer:
         doc_batch_size: int = 32,
         jurisdictions: list[str] | None = None,
         doc_types: list[DocType] | None = None,
+        priority_order: bool = False,
+        concurrency: int = 1,
+        resilient: bool = False,
+        max_consecutive_failures: int = 8,
+        document_ids: list[int] | None = None,
+        record_job: bool = True,
+        progress: BackfillProgress | None = None,
+        sleep: Any = None,
     ) -> EmbeddingJobReport:
-        """Incrementally chunk and embed pending/updated documents into legal_document_chunks."""
+        """Incrementally chunk and embed pending/updated documents into legal_document_chunks.
+
+        - ``priority_order``: federal_law -> case -> state_law, newest first (resumable: the pending
+          query always skips documents already embedded with the current content_hash).
+        - ``concurrency``: number of concurrent embedding requests per batch (1..6).
+        - ``resilient``: on provider errors, back off and retry instead of aborting; documents that
+          fail on their own are skipped for the rest of the run; abort after
+          ``max_consecutive_failures`` consecutive failed batches.
+        - ``document_ids``: restrict to specific documents (used for post-fetch auto-embedding).
+        """
+        sleep_fn = sleep or asyncio.sleep
         config = await self._config_store.get_async(pool)
         client = self._resolve_client(config)
         effective_config = client.config
@@ -476,29 +614,95 @@ class EmbeddingIndexer:
         chunks_upserted = 0
         errors: list[dict[str, Any]] = []
         created_idx: str | None = None
+        skip_ids: set[int] = set()
+        consecutive_failures = 0
+        aborted = False
 
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    _CREATE_JOB_SQL, (job_id, model_name, detected_dim)
-                )
+        def _touch_progress(**updates: Any) -> None:
+            if progress is None:
+                return
+            for key, value in updates.items():
+                setattr(progress, key, value)
+            progress.docs_processed = docs_processed
+            progress.chunks_upserted = chunks_upserted
+            progress.skipped_documents = len(skip_ids)
+            progress.updated_at = datetime.now(timezone.utc)
+
+        _touch_progress(
+            job_id=str(job_id),
+            status="running",
+            priority_order=priority_order,
+            started_at=datetime.now(timezone.utc),
+            batches_failed=0,
+            last_error=None,
+        )
+
+        if record_job:
+            async with pool.connection() as conn:
+                async with conn.transaction():
+                    await conn.execute(_CREATE_JOB_SQL, (job_id, model_name, detected_dim))
 
         pending_sql, base_params = _build_pending_docs_sql(
-            jurisdictions=jurisdictions, doc_types=doc_types
+            jurisdictions=jurisdictions,
+            doc_types=doc_types,
+            priority_order=priority_order,
+            document_ids=document_ids,
+            exclude_ids=resilient,
         )
+
+        async def _record_progress_row() -> None:
+            if not record_job:
+                return
+            try:
+                async with pool.connection() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "UPDATE embedding_jobs SET docs_processed = %s, chunks_upserted = %s, "
+                            "embedding_dim = COALESCE(%s, embedding_dim) WHERE job_id = %s",
+                            (docs_processed, chunks_upserted, detected_dim, job_id),
+                        )
+            except Exception as exc:  # progress bookkeeping must never stop the job
+                logger.debug("Embedding job progress update failed: %s", exc)
+
+        async def _after_success(n_docs: int, n_chunks: int, dim: int | None) -> None:
+            nonlocal docs_processed, chunks_upserted, detected_dim, created_idx
+            docs_processed += n_docs
+            chunks_upserted += n_chunks
+            if dim is not None:
+                detected_dim = dim
+            if effective_config.dimensions is None and detected_dim is not None:
+                async with pool.connection() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "UPDATE embedding_config SET dimensions = %s, updated_at = now() "
+                            "WHERE id = 1 AND dimensions IS NULL",
+                            (detected_dim,),
+                        )
+            # Make sure the HNSW index exists early in long runs (no-op when present).
+            if created_idx is None and detected_dim is not None and n_chunks > 0:
+                try:
+                    async with pool.connection() as conn:
+                        async with conn.transaction():
+                            created_idx = await ensure_hnsw_index_async(
+                                conn, model_name, detected_dim
+                            )
+                except Exception as exc:
+                    logger.warning("Deferred HNSW index creation: %s", exc)
 
         try:
             while True:
-                remaining = (limit - docs_processed) if limit > 0 else doc_batch_size
-                if limit > 0 and remaining <= 0:
+                if limit > 0 and docs_processed >= limit:
                     break
-                fetch_size = min(doc_batch_size, remaining) if limit > 0 else doc_batch_size
-
+                fetch_size = (
+                    min(doc_batch_size, limit - docs_processed) if limit > 0 else doc_batch_size
+                )
                 query_params = {
                     **base_params,
                     "embedding_model": model_name,
                     "batch_limit": fetch_size,
                 }
+                if resilient:
+                    query_params["skip_ids"] = sorted(skip_ids)
                 async with pool.connection() as conn:
                     cur = await conn.execute(pending_sql, query_params)
                     rows = await cur.fetchall()
@@ -506,65 +710,77 @@ class EmbeddingIndexer:
                 if not rows:
                     break
 
-                chunk_records: list[dict[str, Any]] = []
-                batch_doc_ids: list[int] = []
-                for row in rows:
-                    doc_id = int(row[0])
-                    batch_doc_ids.append(doc_id)
-                    doc_chunks = chunk_legal_document(
-                        jurisdiction=str(row[1]),
-                        citation=str(row[2]),
-                        title=str(row[3]),
-                        content_text=str(row[4]),
-                        max_chars=self._max_chars,
-                        overlap_chars=self._overlap,
-                        max_chunks=self._max_chunks,
+                if progress is not None:
+                    tiers = {str(r[1]) for r in rows}
+                    _touch_progress(
+                        current_tier="US-FED" if tiers == {"US-FED"} else ",".join(sorted(tiers))[:120]
                     )
-                    for ch in doc_chunks:
-                        chunk_records.append(
+
+                try:
+                    chunk_records, batch_doc_ids, dim = await self._embed_rows(
+                        client, rows, model_name=model_name, concurrency=concurrency
+                    )
+                    if not chunk_records:
+                        if resilient:
+                            skip_ids.update(int(r[0]) for r in rows)
+                            continue
+                        break
+                    await self._store_chunks(pool, chunk_records, batch_doc_ids, model_name)
+                    await _after_success(len(rows), len(chunk_records), dim)
+                    consecutive_failures = 0
+                    _touch_progress()
+                    await _record_progress_row()
+                except Exception as exc:
+                    if not resilient:
+                        raise
+                    consecutive_failures += 1
+                    err_text = f"{type(exc).__name__}: {exc}"[:400]
+                    if len(errors) < 50:
+                        errors.append(
                             {
-                                "document_id": doc_id,
-                                "chunk_index": ch.chunk_index,
-                                "chunk_text": ch.chunk_text,
-                                "char_start": ch.char_start,
-                                "char_end": ch.char_end,
-                                "content_hash": str(row[5]),
-                                "embedding_model": model_name,
+                                "error": err_text,
+                                "first_document_id": int(rows[0][0]),
+                                "batch_size": len(rows),
                             }
                         )
-
-                if not chunk_records:
-                    break
-
-                texts = [rec["chunk_text"] for rec in chunk_records]
-                vectors = await client.aembed_texts(texts)
-                detected_dim = len(vectors[0])
-
-                for rec, vec in zip(chunk_records, vectors, strict=True):
-                    rec["embedding_dim"] = detected_dim
-                    rec["embedding"] = format_pgvector_literal(vec)
-
-                async with pool.connection() as conn:
-                    async with conn.transaction():
-                        await conn.execute(
-                            _DELETE_STALE_CHUNKS_SQL,
-                            {"doc_ids": batch_doc_ids, "embedding_model": model_name},
-                        )
-                        async with conn.cursor() as cur:
-                            await cur.executemany(_INSERT_CHUNK_SQL, chunk_records)
-
-                docs_processed += len(rows)
-                chunks_upserted += len(chunk_records)
-
-                # Update persisted detected dimension if config had dimensions=None
-                if effective_config.dimensions is None and detected_dim is not None:
-                    async with pool.connection() as conn:
-                        async with conn.transaction():
-                            await conn.execute(
-                                "UPDATE embedding_config SET dimensions = %s, updated_at = now() "
-                                "WHERE id = 1 AND dimensions IS NULL",
-                                (detected_dim,),
-                            )
+                    if progress is not None:
+                        progress.batches_failed += 1
+                    _touch_progress(last_error=err_text)
+                    logger.warning(
+                        "Embedding batch failed (%d consecutive): %s",
+                        consecutive_failures,
+                        err_text,
+                    )
+                    if consecutive_failures >= max_consecutive_failures:
+                        aborted = True
+                        break
+                    await sleep_fn(min(5.0 * (2 ** min(consecutive_failures - 1, 5)), 120.0))
+                    if consecutive_failures >= 2 and len(rows) > 1:
+                        # Isolate poison documents: embed one by one, skip the ones that fail.
+                        any_ok = False
+                        for row in rows:
+                            try:
+                                recs, ids, d = await self._embed_rows(
+                                    client, [row], model_name=model_name, concurrency=1
+                                )
+                                if not recs:
+                                    skip_ids.add(int(row[0]))
+                                    continue
+                                await self._store_chunks(pool, recs, ids, model_name)
+                                await _after_success(1, len(recs), d)
+                                any_ok = True
+                            except Exception as one_exc:
+                                skip_ids.add(int(row[0]))
+                                logger.warning(
+                                    "Skipping document %s after embedding failure: %s",
+                                    row[0],
+                                    one_exc,
+                                )
+                        if any_ok:
+                            consecutive_failures = 0
+                        _touch_progress()
+                        await _record_progress_row()
+                    continue
 
                 # Guard against infinite loops if a filtered doc produced 0 chunks
                 if len(rows) < fetch_size:
@@ -578,20 +794,25 @@ class EmbeddingIndexer:
                         )
                     await conn.execute("ANALYZE legal_document_chunks")
 
-            status = "completed" if not errors else "partial"
-            async with pool.connection() as conn:
-                async with conn.transaction():
-                    await conn.execute(
-                        _FINISH_JOB_SQL,
-                        (
-                            status,
-                            detected_dim,
-                            docs_processed,
-                            chunks_upserted,
-                            Jsonb(errors),
-                            job_id,
-                        ),
-                    )
+            if aborted:
+                status = "partial" if docs_processed > 0 else "failed"
+            else:
+                status = "completed" if not errors else "partial"
+            if record_job:
+                async with pool.connection() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            _FINISH_JOB_SQL,
+                            (
+                                status,
+                                detected_dim,
+                                docs_processed,
+                                chunks_upserted,
+                                Jsonb(errors),
+                                job_id,
+                            ),
+                        )
+            _touch_progress(status=status)
             return EmbeddingJobReport(
                 job_id=job_id,
                 status=status,
@@ -602,22 +823,44 @@ class EmbeddingIndexer:
                 hnsw_index_name=created_idx,
                 errors=errors,
             )
-        except Exception as exc:
-            errors.append({"error": str(exc)})
-            try:
-                async with pool.connection() as conn:
-                    async with conn.transaction():
-                        await conn.execute(
-                            _FINISH_JOB_SQL,
-                            (
-                                "partial" if docs_processed > 0 else "failed",
-                                detected_dim,
-                                docs_processed,
-                                chunks_upserted,
-                                Jsonb(errors),
-                                job_id,
-                            ),
-                        )
-            except Exception:
-                logger.exception("Failed recording failed embedding job %s", job_id)
+        except BaseException as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            errors.append({"error": "cancelled" if cancelled else str(exc)})
+            final_status = "partial" if docs_processed > 0 else "failed"
+            _touch_progress(status="cancelled" if cancelled else final_status, last_error=str(exc)[:400])
+            if record_job:
+                try:
+                    async with pool.connection() as conn:
+                        async with conn.transaction():
+                            await conn.execute(
+                                _FINISH_JOB_SQL,
+                                (
+                                    final_status,
+                                    detected_dim,
+                                    docs_processed,
+                                    chunks_upserted,
+                                    Jsonb(errors),
+                                    job_id,
+                                ),
+                            )
+                except BaseException:
+                    logger.exception("Failed recording failed embedding job %s", job_id)
             raise
+
+    async def embed_document_ids_async(
+        self, pool: AsyncConnectionPool, document_ids: Sequence[int]
+    ) -> EmbeddingJobReport | None:
+        """Embed a handful of freshly fetched documents (Firecrawl / on-demand) without a job row."""
+        ids = sorted({int(i) for i in document_ids if int(i) > 0})
+        if not ids:
+            return None
+        config = await self._config_store.get_async(pool)
+        if self._injected_client is None and not config.is_configured:
+            return None
+        return await self.backfill_async(
+            pool,
+            limit=len(ids),
+            doc_batch_size=min(len(ids), 64),
+            document_ids=ids,
+            record_job=False,
+        )

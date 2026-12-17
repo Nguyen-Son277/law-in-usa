@@ -37,6 +37,13 @@ def _ensure_test_database_exists(test_db_url: str) -> None:
             conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_firecrawl_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let a developer's real FIRECRAWL_API_KEY in .env spend credits during tests."""
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "")
+    monkeypatch.setenv("FIRECRAWL_API_BASE_URL", "https://api.firecrawl.dev")
+
+
 @pytest.fixture(scope="session")
 def test_database_url() -> str:
     url = os.getenv("TEST_DATABASE_URL") or get_settings().test_database_url
@@ -60,7 +67,7 @@ def clean_db(sync_pool: ConnectionPool) -> Iterator[None]:
         with conn.transaction():
             conn.execute(
                 "TRUNCATE TABLE legal_documents, collection_runs, collection_checkpoints, "
-                "embedding_config, embedding_jobs "
+                "embedding_config, embedding_jobs, firecrawl_config "
                 "RESTART IDENTITY CASCADE"
             )
     yield

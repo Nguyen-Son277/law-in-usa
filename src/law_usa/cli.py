@@ -47,6 +47,12 @@ embedding_app = typer.Typer(
 )
 app.add_typer(db_app, name="db")
 app.add_typer(embedding_app, name="embedding")
+sync_app = typer.Typer(
+    name="sync",
+    help="Push the local legal corpus to a remote law-in-usa deployment over HTTPS.",
+    no_args_is_help=True,
+)
+app.add_typer(sync_app, name="sync")
 
 console = Console()
 _VALID_SCOPES = frozenset({"all", "federal", "states", "cases"})
@@ -544,6 +550,13 @@ def embedding_backfill(
     doc_type: list[DocType] | None = typer.Option(
         None, "--doc-type", "-t", help="Optional doc_type filter (repeatable)."
     ),
+    priority: bool = typer.Option(
+        False, "--priority/--no-priority", help="Embed federal_law, then case, then state_law (newest first)."
+    ),
+    concurrency: int = typer.Option(1, "--concurrency", min=1, max=6),
+    resilient: bool = typer.Option(
+        False, "--resilient/--strict", help="Back off and continue on provider errors."
+    ),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """Incrementally chunk and embed pending legal documents into pgvector."""
@@ -561,6 +574,9 @@ def embedding_backfill(
                 doc_batch_size=batch_size,
                 jurisdictions=jurisdiction,
                 doc_types=doc_type,
+                priority_order=priority,
+                concurrency=concurrency,
+                resilient=resilient,
             )
         finally:
             await pool.close()
@@ -584,6 +600,75 @@ def embedding_clear() -> None:
     finally:
         pool.close()
     console.print("[yellow]Cleared database embedding_config.[/yellow]")
+
+
+@sync_app.command("push")
+def sync_push(
+    target_url: str = typer.Option(
+        ..., "--target-url", help="Remote API base URL, e.g. https://example.trycloudflare.com"
+    ),
+    admin_token: str | None = typer.Option(
+        None,
+        "--admin-token",
+        envvar="SYNC_ADMIN_TOKEN",
+        help="Remote X-Admin-Token (defaults to SYNC_ADMIN_TOKEN, then local ADMIN_API_TOKEN). Never printed.",
+        show_default=False,
+    ),
+    batch_size: int = typer.Option(250, "--batch-size", min=1, max=500),
+    start_id: int = typer.Option(0, "--start-id", min=0, help="Resume after this local document id."),
+    limit: int = typer.Option(0, "--limit", min=0, help="Max documents to push (0 = all)."),
+    timeout: float = typer.Option(120.0, "--timeout", min=5.0),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Read + compress only; do not send."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Stream local legal_documents to POST /v1/admin/documents/import (gzip, idempotent upsert)."""
+    from law_usa.db.sync import CorpusSyncPusher, SyncPushError
+
+    settings = get_settings()
+    _configure_logging(settings)
+    token = (admin_token or settings.admin_api_token or "").strip() or None
+    pusher = CorpusSyncPusher(
+        settings.database_url,
+        target_url,
+        token,
+        batch_size=batch_size,
+        timeout_seconds=timeout,
+    )
+    total = pusher.count_pending(start_id)
+    if not json_output:
+        console.print(
+            f"[cyan]Pushing {total} documents (id > {start_id}) to {pusher.import_url} "
+            f"in batches of {batch_size}{' [dry-run]' if dry_run else ''}...[/cyan]"
+        )
+
+    def _on_batch(batch: Any, rep: Any) -> None:
+        if json_output:
+            return
+        rate = rep.sent / rep.elapsed_seconds if rep.elapsed_seconds else 0.0
+        console.print(
+            f"batch {batch.batch_index + 1}: ids {batch.first_id}-{batch.last_id} "
+            f"sent={batch.sent} ins={batch.inserted} upd={batch.updated} "
+            f"same={batch.unchanged} rej={batch.rejected} gz={batch.gzip_bytes // 1024}KB | "
+            f"total {rep.sent}/{total} ({rate:.0f} docs/s)"
+        )
+
+    try:
+        report = pusher.push(
+            start_id=start_id, limit=limit, dry_run=dry_run, on_batch=_on_batch
+        )
+    except SyncPushError as exc:
+        console.print(f"[red]Sync failed:[/red] {exc}")
+        console.print("[yellow]Resume with --start-id set to the last successful batch id.[/yellow]")
+        raise typer.Exit(code=1) from exc
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        console.print("[bold green]Sync complete[/bold green]")
+        console.print(report.model_dump(exclude={"rejected_errors"}))
+        if report.rejected_errors:
+            console.print("[yellow]Rejected samples:[/yellow]")
+            for err in report.rejected_errors[:10]:
+                console.print(f"  - {err}")
 
 
 @app.command("search")

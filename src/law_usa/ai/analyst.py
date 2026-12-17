@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 
 import httpx
@@ -27,8 +28,114 @@ from law_usa.retrieval.retriever import (
     EvidenceQuery,
     SearchMode,
 )
+from law_usa.sources.firecrawl import (
+    FIRECRAWL_RETRIEVAL_MODE,
+    FirecrawlConfigStore,
+    FirecrawlLegalSearchService,
+    FirecrawlPersistOutcome,
+    best_matching_passage,
+)
 
 logger = logging.getLogger(__name__)
+
+EmbedScheduler = Callable[[list[int]], None]
+
+# Sufficiency gate thresholds (per jurisdiction). A jurisdiction counts as covered when it has an
+# exact citation/Firecrawl hit, a law document whose title/citation covers >= half of the topic
+# terms, or a strong lexical/semantic match.
+GAP_MIN_TOPIC_COVERAGE = 0.5
+GAP_MIN_SEMANTIC_SCORE = 0.55
+GAP_MIN_LEXICAL_SCORE = 0.3
+MAX_FIRECRAWL_QUERIES_PER_ANALYSIS = 3
+MAX_SUGGESTED_CITATIONS = 2
+
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "what", "which", "when", "where", "does", "that", "this", "with", "from", "under",
+        "about", "laws", "state", "states", "federal", "statute", "statutes", "statutory",
+        "govern", "governs", "governing", "apply", "applies", "there", "their", "they",
+        "have", "into", "than", "then", "each", "also", "other", "united",
+        "code", "section", "sections", "provision", "provisions",
+    }
+)
+# Tokens of all 50 state names ("new", "york", "north", "carolina", ...) are not topic terms.
+_STATE_NAME_TOKENS: frozenset[str] = frozenset(
+    tok for entry in STATE_REGISTRY.values() for tok in entry.name.lower().split()
+)
+
+
+def _topic_terms(text: str) -> list[str]:
+    """Extract up to 8 distinctive lowercase topic terms (>= 4 chars) from an English query."""
+    terms: list[str] = []
+    for tok in re.findall(r"[a-z][a-z'\-]{3,}", (text or "").lower()):
+        tok = tok.strip("'-")
+        if (
+            len(tok) < 4
+            or tok in _TOPIC_STOPWORDS
+            or tok in _STATE_NAME_TOKENS
+            or tok in terms
+        ):
+            continue
+        terms.append(tok)
+    return terms[:8]
+
+
+def _term_stem(term: str) -> str:
+    return term[: min(len(term), 6)]
+
+
+def _topic_coverage(item: EvidenceItem, terms: list[str]) -> float:
+    if not terms:
+        return 0.0
+    haystack = f"{item.title} {item.citation}".lower()
+    hits = sum(1 for t in terms if _term_stem(t) in haystack)
+    return hits / len(terms)
+
+
+def assess_jurisdiction_gaps(
+    items: list[EvidenceItem],
+    target_jurisdictions: list[str],
+    topic_query: str,
+) -> list[str]:
+    """Return the target jurisdictions whose retrieved evidence is missing or off-topic."""
+    terms = _topic_terms(topic_query)
+    gaps: list[str] = []
+    for jur in target_jurisdictions:
+        jur_items = [it for it in items if it.jurisdiction == jur]
+        if not jur_items:
+            gaps.append(jur)
+            continue
+        if any(
+            it.retrieval_mode in ("citation", FIRECRAWL_RETRIEVAL_MODE) for it in jur_items
+        ):
+            continue
+        if not terms:
+            continue
+        law_items = [it for it in jur_items if it.doc_type != DocType.CASE] or jur_items
+        best_cov = max(_topic_coverage(it, terms) for it in law_items)
+        max_sem = max((it.semantic_score or 0.0) for it in law_items)
+        max_lex = max((it.lexical_score or 0.0) for it in law_items)
+        if (
+            best_cov >= GAP_MIN_TOPIC_COVERAGE
+            or max_sem >= GAP_MIN_SEMANTIC_SCORE
+            or max_lex >= GAP_MIN_LEXICAL_SCORE
+        ):
+            continue
+        gaps.append(jur)
+    return gaps
+
+
+def build_firecrawl_query(jurisdiction: str, topic_query: str) -> str:
+    """Build a focused Firecrawl web query for one jurisdiction's evidence gap."""
+    topic = re.sub(r"\bOR\b", " ", topic_query or "")
+    topic = re.sub(r"[\"()]", " ", topic)
+    topic = " ".join(topic.split())[:220]
+    if jurisdiction == "US-FED":
+        return f"federal statute U.S. Code {topic}".strip()
+    code = jurisdiction.split("-", 1)[-1]
+    entry = STATE_REGISTRY.get(code)
+    state_name = entry.name if entry else code
+    return f"{state_name} state statute {topic}".strip()
 
 _HANDLE_RE = re.compile(r"\[E(\d+)\]")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -57,6 +164,7 @@ class ResearchQueryPlan(BaseModel):
     english_search_query: str
     secondary_queries: list[str] = Field(default_factory=list)
     extracted_citations: list[str] = Field(default_factory=list)
+    suggested_citations: list[str] = Field(default_factory=list)
     inferred_jurisdictions: list[str] = Field(default_factory=list)
     response_language: str = "en"
     planner_used_llm: bool = False
@@ -96,6 +204,13 @@ class LegalAnalysisBrief(BaseModel):
     timing: AnalysisTiming = Field(default_factory=AnalysisTiming)
     llm_model_used: str | None = None
     llm_error: str | None = None
+    evidence_gaps: list[str] = Field(default_factory=list)
+    firecrawl_used: bool = False
+    firecrawl_added_count: int = 0
+    firecrawl_new_documents: int = 0
+    firecrawl_queries: list[str] = Field(default_factory=list)
+    firecrawl_errors: list[str] = Field(default_factory=list)
+    suggested_citations_fetched: list[str] = Field(default_factory=list)
 
 
 _DIRECT_CITATION_STOPWORDS: frozenset[str] = frozenset(
@@ -306,12 +421,132 @@ class LegalAnalystAgent:
         settings: Settings | None = None,
         http_client: httpx.AsyncClient | None = None,
         on_demand_fetcher: OnDemandLegalFetcher | None = None,
+        firecrawl_service: FirecrawlLegalSearchService | None = None,
+        firecrawl_config_store: FirecrawlConfigStore | None = None,
+        embed_scheduler: EmbedScheduler | None = None,
     ) -> None:
         self._retriever = retriever
         self._settings = settings or get_settings()
         self._packer = EvidencePacker()
         self._http_client = http_client
         self._on_demand_fetcher = on_demand_fetcher
+        self._firecrawl_service = firecrawl_service
+        self._firecrawl_config_store = firecrawl_config_store
+        self._embed_scheduler = embed_scheduler
+
+    def _schedule_embedding(self, document_ids: list[int]) -> None:
+        if not document_ids or self._embed_scheduler is None:
+            return
+        try:
+            self._embed_scheduler(list(document_ids))
+        except Exception as exc:
+            logger.warning("Scheduling auto-embedding failed: %s", exc)
+
+    async def _get_firecrawl_service(self) -> FirecrawlLegalSearchService | None:
+        if self._firecrawl_service is not None:
+            return self._firecrawl_service if self._firecrawl_service.config.is_active else None
+        pool = getattr(self._retriever, "_pool", None)
+        if pool is None:
+            return None
+        store = self._firecrawl_config_store or FirecrawlConfigStore(self._settings)
+        try:
+            cfg = await store.get_async(pool)
+        except Exception as exc:
+            logger.warning("Firecrawl config unavailable: %s", exc)
+            return None
+        if not cfg.is_active:
+            return None
+
+        def _on_persisted(ids: list[int]) -> None:
+            self._schedule_embedding(ids)
+
+        self._firecrawl_service = FirecrawlLegalSearchService(
+            pool, cfg, on_persisted=_on_persisted
+        )
+        return self._firecrawl_service
+
+    async def _firecrawl_fill_gaps(
+        self,
+        gaps: list[str],
+        topic_query: str,
+    ) -> tuple[list[EvidenceItem], list[str], list[str], int]:
+        """Run up to 3 concurrent Firecrawl searches for gap jurisdictions and load persisted docs."""
+        service = await self._get_firecrawl_service()
+        if service is None or not gaps:
+            return [], [], [], 0
+        ordered_gaps = [j for j in gaps if j != "US-FED"] + [j for j in gaps if j == "US-FED"]
+        targets = ordered_gaps[:MAX_FIRECRAWL_QUERIES_PER_ANALYSIS]
+        queries = [build_firecrawl_query(jur, topic_query) for jur in targets]
+        outcomes = await asyncio.gather(
+            *(
+                service.search_and_persist(q, jurisdiction_hint=jur)
+                for q, jur in zip(queries, targets)
+            ),
+            return_exceptions=True,
+        )
+        items: list[EvidenceItem] = []
+        errors: list[str] = []
+        new_docs = 0
+        seen_ids: set[int] = set()
+        for q, outcome in zip(queries, outcomes):
+            if isinstance(outcome, BaseException):
+                errors.append(f"Firecrawl search failed: {type(outcome).__name__}")
+                logger.warning("Firecrawl search failed for %r: %s", q, outcome)
+                continue
+            if not isinstance(outcome, FirecrawlPersistOutcome):
+                continue
+            errors.extend(outcome.errors[:3])
+            new_docs += outcome.inserted
+            for doc_id in outcome.document_ids:
+                if doc_id in seen_ids:
+                    continue
+                seen_ids.add(doc_id)
+                try:
+                    item = await self._retriever.get_document(doc_id)
+                except Exception as exc:
+                    logger.warning("Loading Firecrawl document %s failed: %s", doc_id, exc)
+                    continue
+                if item is None:
+                    continue
+                passage = best_matching_passage(item.full_text or item.summary, topic_query)
+                items.append(
+                    item.model_copy(
+                        update={
+                            "retrieval_mode": FIRECRAWL_RETRIEVAL_MODE,
+                            "matched_chunk_text": passage or None,
+                            "full_text": None,
+                            "relevance_score": 0.05,
+                        }
+                    )
+                )
+        return items, queries, errors, new_docs
+
+    async def _fetch_suggested_citations(
+        self, suggested: list[str]
+    ) -> tuple[list[EvidenceItem], list[str]]:
+        """Resolve planner-suggested canonical federal citations via the official-source fetcher."""
+        fetcher = self._get_on_demand_fetcher()
+        if fetcher is None or not suggested:
+            return [], []
+        outcomes = await asyncio.gather(
+            *(fetcher.resolve_or_fetch(cite) for cite in suggested),
+            return_exceptions=True,
+        )
+        items: list[EvidenceItem] = []
+        fetched: list[str] = []
+        for cite, outcome in zip(suggested, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.warning("Suggested citation fetch failed for %r: %s", cite, outcome)
+                continue
+            if not isinstance(outcome, OnDemandFetchResult) or not outcome.primary_items:
+                continue
+            items.extend(outcome.primary_items)
+            fetched.append(outcome.citation)
+            if outcome.fetched_from_source:
+                self._schedule_embedding(
+                    [it.evidence_id for it in outcome.primary_items + outcome.related_cases]
+                )
+        return items, fetched
 
     def _get_on_demand_fetcher(self) -> OnDemandLegalFetcher | None:
         if self._on_demand_fetcher is not None:
@@ -430,6 +665,7 @@ class LegalAnalystAgent:
                     '- "secondary_queries": array of 1-2 short focused 2-3 word English legal sub-queries (e.g., ["consumer privacy", "administrative regulation"])\n'
                     '- "extracted_citations": array of any U.S. legal citations or docket numbers explicitly mentioned (e.g. "42 U.S.C. § 1983")\n'
                     '- "inferred_jurisdictions": array of jurisdiction codes relevant to the question ("US-FED" and/or 2-letter US state codes like "US-CA", "US-NY", "US-TX")\n'
+                    '- "suggested_citations": array of AT MOST 2 canonical federal U.S. Code or C.F.R. section citations (format "5 U.S.C. § 553" or "29 C.F.R. § 1910.1200") that most directly govern the topic, ONLY when you are highly confident; otherwise []. These are used only to fetch the official text, never cited without it.\n'
                     '- "response_language": ISO code of the user question language ("vi" or "en")'
                 ),
             },
@@ -448,7 +684,7 @@ class LegalAnalystAgent:
         ]
 
         raw_content, _, _ = await self._call_chat_llm(
-            planner_messages, temperature=0.0, max_tokens=350
+            planner_messages, temperature=0.0, max_tokens=450
         )
         parsed = _extract_json_object(raw_content or "")
         if not parsed:
@@ -487,11 +723,31 @@ class LegalAnalystAgent:
         if lang not in ("vi", "en"):
             lang = detected_lang
 
+        suggested: list[str] = []
+        seen_suggested = {
+            p.canonical_citation
+            for p in (parse_structured_federal_citation(c) for c in cites)
+            if p is not None
+        }
+        raw_suggested = parsed.get("suggested_citations")
+        if isinstance(raw_suggested, list):
+            for raw_cite in raw_suggested:
+                parsed_cite = parse_structured_federal_citation(
+                    " ".join(str(raw_cite or "").split())
+                )
+                if parsed_cite is None or parsed_cite.canonical_citation in seen_suggested:
+                    continue
+                seen_suggested.add(parsed_cite.canonical_citation)
+                suggested.append(parsed_cite.canonical_citation)
+                if len(suggested) >= MAX_SUGGESTED_CITATIONS:
+                    break
+
         return ResearchQueryPlan(
             original_question=question,
             english_search_query=en_query,
             secondary_queries=secondary,
             extracted_citations=cites,
+            suggested_citations=suggested,
             inferred_jurisdictions=inferred_jurs,
             response_language=lang,
             planner_used_llm=True,
@@ -581,6 +837,7 @@ class LegalAnalystAgent:
         per_branch_limit: int = 6,
         history: list[ChatMessage] | None = None,
         use_llm: bool = True,
+        use_firecrawl: bool = True,
     ) -> LegalAnalysisBrief:
         t_total_start = time.perf_counter()
 
@@ -616,6 +873,7 @@ class LegalAnalystAgent:
 
         collected: list[EvidenceItem] = []
         effective_mode = "lexical"
+        suggested_fetched: list[str] = []
 
         # Step 2a: Citation Fast-Path + R1/R3 Guarded On-Demand Fetch
         cite_outcomes = (
@@ -687,6 +945,14 @@ class LegalAnalystAgent:
                         if isinstance(fetch_outcome, OnDemandFetchResult):
                             collected.extend(fetch_outcome.primary_items)
                             collected.extend(fetch_outcome.related_cases)
+                            if fetch_outcome.fetched_from_source:
+                                self._schedule_embedding(
+                                    [
+                                        it.evidence_id
+                                        for it in fetch_outcome.primary_items
+                                        + fetch_outcome.related_cases
+                                    ]
+                                )
 
         # Step 2b: Direct-Citation Fast Path (< 50ms) vs Full Multi-Branch Retrieval
         all_cites_structured = bool(extracted_cites) and all(
@@ -804,6 +1070,18 @@ class LegalAnalystAgent:
             )
             queries: list[EvidenceQuery] = []
 
+            # Resolve planner-suggested canonical federal provisions concurrently (official text only).
+            suggested_task: asyncio.Task[tuple[list[EvidenceItem], list[str]]] | None = None
+            if (
+                plan.suggested_citations
+                and "US-FED" in target_jurs
+                and DocType.FEDERAL_LAW in allowed_doc_types
+            ):
+                suggested_task = asyncio.create_task(
+                    self._fetch_suggested_citations(
+                        plan.suggested_citations[:MAX_SUGGESTED_CITATIONS]
+                    )
+                )
             if DocType.FEDERAL_LAW in allowed_doc_types and "US-FED" in target_jurs:
                 queries.append(
                     EvidenceQuery(
@@ -867,6 +1145,12 @@ class LegalAnalystAgent:
                 *(self._retriever.search(q) for q in queries),
                 return_exceptions=True,
             )
+            if suggested_task is not None:
+                try:
+                    suggested_items, suggested_fetched = await suggested_task
+                    collected.extend(suggested_items)
+                except Exception as exc:
+                    logger.warning("Suggested citation resolution failed cleanly: %s", exc)
             for outcome in search_outcomes:
                 if isinstance(outcome, Exception):
                     logger.warning("Analyst retrieval sub-task failed: %s", outcome)
@@ -901,12 +1185,39 @@ class LegalAnalystAgent:
 
         # Enforce R1 post-collection jurisdiction & doc_type guard
         target_jur_set = set(target_jurs)
-        collected = [
-            item
-            for item in collected
-            if item.jurisdiction in target_jur_set
-            and (state_jurs or item.doc_type != DocType.STATE_LAW)
-        ]
+
+        def _passes_guard(item: EvidenceItem) -> bool:
+            return item.jurisdiction in target_jur_set and (
+                bool(state_jurs) or item.doc_type != DocType.STATE_LAW
+            )
+
+        collected = [item for item in collected if _passes_guard(item)]
+
+        # Step 2c: Sufficiency gate + Firecrawl instant legal web search for evidence gaps
+        evidence_gaps = assess_jurisdiction_gaps(
+            collected, target_jurs, plan.english_search_query
+        )
+        firecrawl_queries: list[str] = []
+        firecrawl_errors: list[str] = []
+        firecrawl_added = 0
+        firecrawl_items: list[EvidenceItem] = []
+        if evidence_gaps and use_firecrawl:
+            try:
+                (
+                    firecrawl_items,
+                    firecrawl_queries,
+                    firecrawl_errors,
+                    firecrawl_added,
+                ) = await self._firecrawl_fill_gaps(evidence_gaps, plan.english_search_query)
+            except Exception as exc:
+                logger.warning("Firecrawl gap fill failed cleanly: %s", exc)
+                firecrawl_errors.append(f"Firecrawl gap fill failed: {type(exc).__name__}")
+            firecrawl_items = [
+                item
+                for item in firecrawl_items
+                if _passes_guard(item) and item.doc_type in allowed_doc_types
+            ]
+            collected.extend(firecrawl_items)
 
         retrieval_ms = round((time.perf_counter() - t_ret_start) * 1000.0, 2)
 
@@ -916,6 +1227,7 @@ class LegalAnalystAgent:
             effective_search_mode=effective_mode,
             max_tokens=max_tokens,
             elapsed_ms=retrieval_ms,
+            target_jurisdictions=target_jurs,
         )
 
         # Step 3: Grounded IRAC Legal Synthesis + Citation Verification Audit
@@ -957,4 +1269,11 @@ class LegalAnalystAgent:
             ),
             llm_model_used=llm_model_used,
             llm_error=llm_error,
+            evidence_gaps=evidence_gaps,
+            firecrawl_used=bool(firecrawl_queries),
+            firecrawl_added_count=len(firecrawl_items),
+            firecrawl_new_documents=firecrawl_added,
+            firecrawl_queries=firecrawl_queries,
+            firecrawl_errors=firecrawl_errors[:6],
+            suggested_citations_fetched=suggested_fetched,
         )

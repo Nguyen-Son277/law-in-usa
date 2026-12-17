@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     llm_model: str | None = None
     llm_timeout_seconds: float = 90.0
 
+    # Optional Firecrawl instant legal web search fallback (Cloud or self-hosted).
+    # DB firecrawl_config (editable at /settings) takes precedence when it holds a key/URL.
+    firecrawl_enabled: bool = True
+    firecrawl_api_base_url: str = "https://api.firecrawl.dev"
+    firecrawl_api_key: str | None = None
+    firecrawl_max_results: int = 3
+    firecrawl_timeout_seconds: float = 20.0
+    # Comma-separated hostnames; empty = built-in authoritative legal domain allow-list
+    firecrawl_allowed_domains: str = ""
+
     # Optional admin token for non-localhost config updates
     admin_api_token: str | None = None
 
