@@ -74,6 +74,10 @@ _FEDERAL_HOSTS: tuple[str, ...] = (
     "regulations.gov",
     "justice.gov",
     "uscourts.gov",
+    # Federal agencies whose 2-letter label collides with a state code (va.gov = Veterans Affairs).
+    "va.gov",
+    # Federal hosts whose name contains a state name ("indianaffairs" -> "indiana").
+    "indianaffairs.gov",
 )
 
 _GET_CONFIG_SQL = """
@@ -730,7 +734,10 @@ _STATE_HOST_HINTS: dict[str, str] = {
     "lis.virginia.gov": "US-VA",
     "law.lis.virginia.gov": "US-VA",
     "palegis.us": "US-PA",
+    "mass.gov": "US-MA",
 }
+# State codes that are not safe to read from a bare "<xx>.gov" label (see _FEDERAL_HOSTS).
+_AMBIGUOUS_GOV_STATE_LABELS: frozenset[str] = frozenset({"va"})
 
 
 def detect_jurisdiction_from_url(url: str) -> str | None:
@@ -777,13 +784,18 @@ def detect_jurisdiction_from_url(url: str) -> str | None:
         if host == hint or host.endswith("." + hint):
             return jur
     labels = host.split(".")
-    # e.g. legislature.mi.gov, www.legis.state.ak.us, ksrevisor.org
-    if len(labels) >= 3 and labels[-1] in ("gov", "us"):
-        candidate = labels[-2] if labels[-1] == "gov" else None
-        if labels[-1] == "us" and len(labels) >= 2:
-            candidate = labels[-2]
-        if candidate and candidate in _STATE_CODE_TO_JUR:
+    # e.g. legislature.mi.gov, dos.ny.gov, in.gov, www.legis.state.ak.us
+    if len(labels) >= 2 and labels[-1] in ("gov", "us"):
+        candidate = labels[-2]
+        if (
+            candidate in _STATE_CODE_TO_JUR
+            and not (labels[-1] == "gov" and candidate in _AMBIGUOUS_GOV_STATE_LABELS)
+        ):
             return _STATE_CODE_TO_JUR[candidate]
+    for label in labels:
+        # Exact label match catches short names (ohio, iowa, utah: codes.ohio.gov).
+        if label in _STATE_COMPACT:
+            return _STATE_COMPACT[label]
     for label in labels:
         # Longest names first so "westvirginia" is not read as "virginia", "arkansas" as "kansas".
         for compact, jur in sorted(_STATE_COMPACT.items(), key=lambda kv: -len(kv[0])):
@@ -912,6 +924,35 @@ def best_matching_passage(text: str, query: str, *, max_chars: int = 1400) -> st
     return passage[:max_chars]
 
 
+def _verified_hint_jurisdiction(
+    hit: FirecrawlSearchHit, content: str, citation: str, jurisdiction_hint: str | None
+) -> str | None:
+    """Resolve a jurisdiction the URL could not reveal, only when the page itself supports it.
+
+    - A structured federal citation (``5 U.S.C. § 553``) means US-FED.
+    - A state hint is accepted only if the page title/description/opening names that state.
+    - A US-FED hint is accepted for ``.gov`` hosts or pages that cite the U.S. Code / C.F.R.
+    Anything else returns None so the hit is skipped instead of being mislabelled.
+    """
+    if parse_structured_federal_citation(citation) is not None:
+        return "US-FED"
+    if not jurisdiction_hint:
+        return None
+    head = f"{hit.title}\n{hit.description}\n{content[:1500]}"
+    if jurisdiction_hint == "US-FED":
+        host = (urlparse(hit.url).hostname or "").lower()
+        if host.endswith(".gov") or re.search(r"\bU\.\s?S\.\s?C\.|\bC\.\s?F\.\s?R\.", head):
+            return "US-FED"
+        return None
+    code = jurisdiction_hint.split("-", 1)[-1]
+    entry = STATE_REGISTRY.get(code)
+    if entry is None:
+        return None
+    if re.search(rf"\b{re.escape(entry.name)}\b", head, re.IGNORECASE):
+        return jurisdiction_hint
+    return None
+
+
 def hit_to_raw_record(
     hit: FirecrawlSearchHit,
     *,
@@ -928,11 +969,10 @@ def hit_to_raw_record(
     citation = _best_citation(hit, content)
     jurisdiction = detect_jurisdiction_from_url(hit.url)
     if jurisdiction is None:
-        parsed_cite = parse_structured_federal_citation(citation)
-        if parsed_cite is not None:
-            jurisdiction = "US-FED"
-        else:
-            jurisdiction = jurisdiction_hint or "US-FED"
+        jurisdiction = _verified_hint_jurisdiction(hit, content, citation, jurisdiction_hint)
+        if jurisdiction is None:
+            # Never label an unverifiable page as some jurisdiction's law.
+            return None
     doc_type, doc_subtype = _classify_doc(hit.url, jurisdiction, citation, hit.title)
     title = hit.title or citation
     published = parse_http_or_iso_date(hit.published_date) if hit.published_date else None

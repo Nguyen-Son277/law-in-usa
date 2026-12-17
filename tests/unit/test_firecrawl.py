@@ -122,6 +122,14 @@ def test_custom_domain_list_normalization_and_matching() -> None:
         ("https://legislature.mi.gov/Laws/MCLSearch", "US-MI"),
         ("https://www.legis.state.ak.us/basis/statutes.asp", "US-AK"),
         ("https://www.some.gov/page", None),
+        ("https://codes.ohio.gov/ohio-revised-code/section-119.03", "US-OH"),
+        ("https://www.legis.iowa.gov/law", "US-IA"),
+        ("https://www.in.gov/iga/", "US-IN"),
+        ("https://dos.ny.gov/state-administrative-procedure-act", "US-NY"),
+        ("https://www.mass.gov/codes", "US-MA"),
+        ("https://www.benefits.va.gov/benefits", "US-FED"),
+        ("https://www.indianaffairs.gov/regulations", "US-FED"),
+        ("https://law.lis.virginia.gov/vacode/2.2-4007/", "US-VA"),
     ],
 )
 def test_jurisdiction_detection_from_url(url: str, jur: str | None) -> None:
@@ -170,8 +178,17 @@ def test_hit_to_raw_record_cornell_usc_and_state_page() -> None:
     assert hit_to_raw_record(thin, query="q", jurisdiction_hint="US-NY") is None
 
     unknown_host = FirecrawlSearchHit(url="https://www.some.gov/rules", title="Agency rules", markdown="Rule text " * 30)
-    hinted = hit_to_raw_record(unknown_host, query="q", jurisdiction_hint="US-TX")
+    # The page never names Texas: it must not be stored as Texas law just because of the hint.
+    assert hit_to_raw_record(unknown_host, query="q", jurisdiction_hint="US-TX") is None
+    tx_named = unknown_host.model_copy(update={"title": "Texas agency rules"})
+    hinted = hit_to_raw_record(tx_named, query="q", jurisdiction_hint="US-TX")
     assert hinted is not None and hinted.jurisdiction == "US-TX"
+    # A US-FED hint is accepted for .gov hosts; a non-.gov page without U.S.C./C.F.R. is skipped.
+    fed = hit_to_raw_record(unknown_host, query="q", jurisdiction_hint="US-FED")
+    assert fed is not None and fed.jurisdiction == "US-FED"
+    casetext = FirecrawlSearchHit(url="https://casetext.com/statute/x", title="Rules", markdown="Rule text " * 30)
+    assert hit_to_raw_record(casetext, query="q", jurisdiction_hint="US-FED") is None
+    assert hit_to_raw_record(casetext, query="q", jurisdiction_hint=None) is None
 
 
 def test_config_semantics_and_key_masking() -> None:

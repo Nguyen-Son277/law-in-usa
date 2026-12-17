@@ -4,11 +4,13 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
@@ -213,6 +215,18 @@ _PRIORITY_ORDER_SQL = (
     "(CASE d.doc_type WHEN 'federal_law' THEN 0 WHEN 'case' THEN 1 ELSE 2 END) ASC, "
     "d.effective_or_decision_date DESC, d.id ASC"
 )
+
+_PROVIDER_WIDE_ERROR_RE = re.compile(
+    r"HTTP (?:408|429|5\d\d)\b|transport error|failed after retries|timed? ?out",
+    re.IGNORECASE,
+)
+
+
+def _is_provider_wide_error(exc: BaseException) -> bool:
+    """True for rate-limit / server / network failures that are not caused by one document."""
+    if isinstance(exc, (httpx.HTTPError, asyncio.TimeoutError, ConnectionError)):
+        return True
+    return bool(_PROVIDER_WIDE_ERROR_RE.search(str(exc)))
 
 
 def _build_pending_docs_sql(
@@ -755,8 +769,14 @@ class EmbeddingIndexer:
                         aborted = True
                         break
                     await sleep_fn(min(5.0 * (2 ** min(consecutive_failures - 1, 5)), 120.0))
-                    if consecutive_failures >= 2 and len(rows) > 1:
+                    if (
+                        consecutive_failures >= 2
+                        and len(rows) > 1
+                        and not _is_provider_wide_error(exc)
+                    ):
                         # Isolate poison documents: embed one by one, skip the ones that fail.
+                        # Not done for 429/5xx/transport errors: those hit every document, and
+                        # isolating would wrongly skip whole batches during a provider outage.
                         any_ok = False
                         for row in rows:
                             try:

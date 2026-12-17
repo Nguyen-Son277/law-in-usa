@@ -122,7 +122,8 @@ class EmbeddingBackfillRequest(BaseModel):
     priority_order: bool = True
     concurrency: int = Field(default=1, ge=1, le=6)
     resilient: bool | None = None  # default: True for background jobs, False when wait=True
-    max_consecutive_failures: int = Field(default=8, ge=1, le=100)
+    # default: 8 when wait=True; 60 for background jobs (~2h of provider outage at the 120s backoff cap)
+    max_consecutive_failures: int | None = Field(default=None, ge=1, le=200)
 
 
 MAX_IMPORT_ITEMS = 500
@@ -692,7 +693,7 @@ def create_app(
                 priority_order=body.priority_order,
                 concurrency=body.concurrency,
                 resilient=bool(body.resilient) if body.resilient is not None else False,
-                max_consecutive_failures=body.max_consecutive_failures,
+                max_consecutive_failures=body.max_consecutive_failures or 8,
             )
             retriever.invalidate_embedding_cache()
             return EmbeddingBackfillTriggerResponse(
@@ -717,7 +718,7 @@ def create_app(
                     priority_order=body.priority_order,
                     concurrency=body.concurrency,
                     resilient=body.resilient if body.resilient is not None else True,
-                    max_consecutive_failures=body.max_consecutive_failures,
+                    max_consecutive_failures=body.max_consecutive_failures or 60,
                     progress=progress,
                 )
             except asyncio.CancelledError:

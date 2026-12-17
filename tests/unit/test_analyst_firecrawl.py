@@ -130,6 +130,62 @@ def test_gap_assessment_flags_missing_and_offtopic_jurisdictions() -> None:
     assert assess_jurisdiction_gaps([], ["US-FED"], QUESTION) == ["US-FED"]
 
 
+def test_gap_assessment_ignores_incidental_citation_lookups() -> None:
+    jurs = ["US-FED", "US-NY", "US-TX"]
+    # Cross-reference lookup hit: citation mode with a high citation-similarity lexical score.
+    incidental = NY_IRRELEVANT.model_copy(update={"retrieval_mode": "citation", "lexical_score": 1.4})
+    assert assess_jurisdiction_gaps(
+        [*FED_DOCS, TX_DOC, incidental], jurs, QUESTION, anchor_ids=set()
+    ) == ["US-NY"]
+    # The same hit counts when the user explicitly asked for that citation.
+    assert assess_jurisdiction_gaps(
+        [*FED_DOCS, TX_DOC, incidental], jurs, QUESTION, anchor_ids={incidental.evidence_id}
+    ) == []
+
+
+def test_firecrawl_query_stays_on_one_jurisdiction() -> None:
+    topic = "federal statutes New York Texas state laws administrative rulemaking agency notice"
+    tx = build_firecrawl_query("US-TX", topic)
+    ny = build_firecrawl_query("US-NY", topic)
+    fed = build_firecrawl_query("US-FED", topic)
+    assert tx == "Texas state statute administrative rulemaking agency notice"
+    assert ny == "New York state statute administrative rulemaking agency notice"
+    assert "Texas" not in ny and "New York" not in tx
+    assert "New York" not in fed and "Texas" not in fed
+    assert "West" not in build_firecrawl_query("US-VA", "West Virginia and Virginia notice and comment")
+    assert "notice and comment" in build_firecrawl_query("US-VA", "Virginia notice and comment")
+
+
+async def test_state_retrieval_runs_one_branch_per_state() -> None:
+    """A combined NY+TX top-N can be monopolised by one state; each state needs its own branch."""
+    tx2 = TX_DOC.model_copy(
+        update={"evidence_id": 202, "canonical_id": "cid-202", "citation": "Tex. Gov't Code § 2001.029"}
+    )
+    ny_docs = [
+        NY_IRRELEVANT.model_copy(
+            update={"evidence_id": 310 + i, "canonical_id": f"cid-ny-{i}", "title": f"Administrative rule making notice {i}"}
+        )
+        for i in range(8)
+    ]
+
+    class MonopolyRetriever(FakeRetriever):
+        async def search(self, query: EvidenceQuery) -> EvidenceSearchResponse:
+            resp = await super().search(query)
+            if query.doc_types == [DocType.STATE_LAW]:
+                # Like the real ranker: NY outranks TX, the list is cut at the limit.
+                ranked = sorted(resp.items, key=lambda d: d.jurisdiction != "US-NY")[: query.limit]
+                resp = resp.model_copy(update={"items": ranked, "count": len(ranked)})
+            return resp
+
+    retriever = MonopolyRetriever([*ny_docs, TX_DOC, tx2])
+    agent = LegalAnalystAgent(retriever, settings=_settings(), firecrawl_service=FakeFirecrawlService())  # type: ignore[arg-type]
+    brief = await agent.analyze(QUESTION, use_llm=False)
+    state_queries = [q for q in retriever.queries if q.doc_types == [DocType.STATE_LAW]]
+    assert sorted(tuple(q.jurisdictions or []) for q in state_queries) == [("US-NY",), ("US-TX",)]
+    counts = brief.evidence_pack.jurisdiction_counts
+    assert counts.get("US-TX", 0) >= 2 and counts.get("US-NY", 0) >= 2 and counts.get("US-FED", 0) >= 2
+
+
 def test_firecrawl_query_builder_uses_state_names() -> None:
     q = build_firecrawl_query("US-NY", "administrative rulemaking OR agency notice")
     assert q.startswith("New York state statute")

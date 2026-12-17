@@ -441,6 +441,56 @@ async def test_priority_backfill_order_resilience_and_auto_embed(
     assert [j[0] for j in jobs] == ["completed", "completed", "partial", "failed"]
 
 
+async def test_resilient_backfill_does_not_skip_documents_during_provider_outage(
+    sync_pool: ConnectionPool, async_pool: AsyncConnectionPool, clean_db: None
+) -> None:
+    """429/5xx hit every document; they must trigger back-off, not poison-document skipping."""
+    LegalDocumentRepository(sync_pool).upsert_batch(
+        [
+            _doc(i, "US-CA", DocType.STATE_LAW, "state_statute", f"Cal. Gov. Code § {i}", f"State {i}", f"state law text {i} " * 10)
+            for i in range(1, 5)
+        ]
+    )
+    endpoint = "https://embed.test.local/v1/embeddings"
+    store = EmbeddingConfigStore(_settings())
+    await store.save_async(
+        async_pool,
+        EmbeddingConfigUpdate(api_base_url="https://embed.test.local/v1", api_key="sk-x", model_name="test-embed", dimensions=64),
+    )
+    calls = {"n": 0}
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] <= 30:  # long outage: more than one isolation pass worth of failures
+            return httpx.Response(503, json={"error": "upstream unavailable"})
+        inputs = json.loads(request.content)["input"]
+        return httpx.Response(200, json={"data": [{"index": i, "embedding": _vec(t)} for i, t in enumerate(inputs)]})
+
+    async def _no_sleep(_: float) -> None:
+        return None
+
+    from law_usa.embeddings.client import ExternalEmbeddingClient
+    from law_usa.embeddings.indexer import BackfillProgress
+
+    cfg = await store.get_async(async_pool)
+    with respx.mock(assert_all_mocked=True) as router:
+        router.post(endpoint).mock(side_effect=_respond)
+        client = ExternalEmbeddingClient(cfg, max_retries=0)
+        indexer = EmbeddingIndexer(_settings(), config_store=store, client=client)
+        progress = BackfillProgress()
+        report = await indexer.backfill_async(
+            async_pool,
+            doc_batch_size=4,
+            resilient=True,
+            max_consecutive_failures=60,
+            progress=progress,
+            sleep=_no_sleep,
+        )
+    assert report.docs_processed == 4
+    assert progress.skipped_documents == 0
+    assert progress.batches_failed >= 2
+
+
 def test_row_to_import_item_roundtrip_shape() -> None:
     row = (
         1, "US-FED", "federal_law", "us_code", "uscode-5-sec-553", "5 U.S.C. § 553", None, "Rule making",

@@ -47,6 +47,8 @@ GAP_MIN_TOPIC_COVERAGE = 0.5
 GAP_MIN_SEMANTIC_SCORE = 0.55
 GAP_MIN_LEXICAL_SCORE = 0.3
 MAX_FIRECRAWL_QUERIES_PER_ANALYSIS = 3
+# Up to this many target states get their own retrieval branch (beyond it: one combined branch).
+MAX_PER_STATE_BRANCHES = 6
 MAX_SUGGESTED_CITATIONS = 2
 
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
@@ -96,8 +98,17 @@ def assess_jurisdiction_gaps(
     items: list[EvidenceItem],
     target_jurisdictions: list[str],
     topic_query: str,
+    *,
+    anchor_ids: set[int] | None = None,
 ) -> list[str]:
-    """Return the target jurisdictions whose retrieved evidence is missing or off-topic."""
+    """Return the target jurisdictions whose retrieved evidence is missing or off-topic.
+
+    ``anchor_ids`` are the evidence ids of citations the user (or planner) explicitly asked for.
+    When given, only those citation-mode hits prove coverage: incidental cross-reference lookups
+    (``retrieval_mode="citation"`` with a citation-similarity ``lexical_score``) say nothing about
+    whether the jurisdiction's evidence is on topic. ``None`` keeps the legacy behaviour where any
+    citation-mode hit counts.
+    """
     terms = _topic_terms(topic_query)
     gaps: list[str] = []
     for jur in target_jurisdictions:
@@ -105,16 +116,30 @@ def assess_jurisdiction_gaps(
         if not jur_items:
             gaps.append(jur)
             continue
-        if any(
-            it.retrieval_mode in ("citation", FIRECRAWL_RETRIEVAL_MODE) for it in jur_items
-        ):
+
+        def _is_anchor(it: EvidenceItem) -> bool:
+            if it.retrieval_mode == FIRECRAWL_RETRIEVAL_MODE:
+                return True
+            if it.retrieval_mode != "citation":
+                return False
+            return anchor_ids is None or it.evidence_id in anchor_ids
+
+        if any(_is_anchor(it) for it in jur_items):
             continue
         if not terms:
             continue
         law_items = [it for it in jur_items if it.doc_type != DocType.CASE] or jur_items
         best_cov = max(_topic_coverage(it, terms) for it in law_items)
         max_sem = max((it.semantic_score or 0.0) for it in law_items)
-        max_lex = max((it.lexical_score or 0.0) for it in law_items)
+        # Citation-lookup lexical scores measure citation similarity, not topical relevance.
+        max_lex = max(
+            (
+                (it.lexical_score or 0.0)
+                for it in law_items
+                if it.retrieval_mode != "citation"
+            ),
+            default=0.0,
+        )
         if (
             best_cov >= GAP_MIN_TOPIC_COVERAGE
             or max_sem >= GAP_MIN_SEMANTIC_SCORE
@@ -125,11 +150,39 @@ def assess_jurisdiction_gaps(
     return gaps
 
 
+# Full state names, longest first so "West Virginia" is removed before "Virginia".
+_STATE_NAME_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(name)
+        for name in sorted(
+            (entry.name for entry in STATE_REGISTRY.values()), key=len, reverse=True
+        )
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+_FIRECRAWL_GENERIC_RE = re.compile(
+    r"\b(?:OR|federal|state|states|statutes?|laws?|U\.?S\.?\s+Code|United)\b",
+    re.IGNORECASE,
+)
+
+
+def _firecrawl_topic(topic_query: str) -> str:
+    """Strip other jurisdictions' names and generic words so each gap query stays on one state."""
+    topic = re.sub(r"[\"()]", " ", topic_query or "")
+    topic = _STATE_NAME_RE.sub(" ", topic)
+    topic = _FIRECRAWL_GENERIC_RE.sub(" ", topic)
+    topic = re.sub(r"\s+([,;:])", r"\1", topic)
+    topic = " ".join(topic.split()).strip(" ,;:-")
+    return topic[:220]
+
+
 def build_firecrawl_query(jurisdiction: str, topic_query: str) -> str:
     """Build a focused Firecrawl web query for one jurisdiction's evidence gap."""
-    topic = re.sub(r"\bOR\b", " ", topic_query or "")
-    topic = re.sub(r"[\"()]", " ", topic)
-    topic = " ".join(topic.split())[:220]
+    topic = _firecrawl_topic(topic_query)
+    if not topic:
+        topic = " ".join(re.sub(r"[\"()]|\bOR\b", " ", topic_query or "").split())[:220]
     if jurisdiction == "US-FED":
         return f"federal statute U.S. Code {topic}".strip()
     code = jurisdiction.split("-", 1)[-1]
@@ -874,6 +927,9 @@ class LegalAnalystAgent:
         collected: list[EvidenceItem] = []
         effective_mode = "lexical"
         suggested_fetched: list[str] = []
+        # Evidence ids of explicitly requested citations (user-extracted or planner-suggested);
+        # only these citation hits prove a jurisdiction is covered in the sufficiency gate.
+        anchor_ids: set[int] = set()
 
         # Step 2a: Citation Fast-Path + R1/R3 Guarded On-Demand Fetch
         cite_outcomes = (
@@ -900,6 +956,7 @@ class LegalAnalystAgent:
                 logger.warning("Analyst citation lookup failed for %r: %s", cite, outcome)
             elif isinstance(outcome, list):
                 collected.extend(outcome)
+                anchor_ids.update(it.evidence_id for it in outcome)
             parsed_cite = parse_structured_federal_citation(cite)
             parsed_cite_pairs.append((cite, parsed_cite))
             if parsed_cite is not None:
@@ -945,6 +1002,9 @@ class LegalAnalystAgent:
                         if isinstance(fetch_outcome, OnDemandFetchResult):
                             collected.extend(fetch_outcome.primary_items)
                             collected.extend(fetch_outcome.related_cases)
+                            anchor_ids.update(
+                                it.evidence_id for it in fetch_outcome.primary_items
+                            )
                             if fetch_outcome.fetched_from_source:
                                 self._schedule_embedding(
                                     [
@@ -1105,16 +1165,32 @@ class LegalAnalystAgent:
                     )
                 )
             if DocType.STATE_LAW in allowed_doc_types and state_jurs:
-                queries.append(
-                    EvidenceQuery(
-                        q=primary_q,
-                        jurisdictions=state_jurs,
-                        doc_types=[DocType.STATE_LAW],
-                        search_mode=search_mode,
-                        semantic_weight=semantic_weight,
-                        limit=per_branch_limit,
+                if 2 <= len(state_jurs) <= MAX_PER_STATE_BRANCHES:
+                    # One branch per state: a combined top-N is easily monopolised by one state,
+                    # which starves the per-jurisdiction packer quota of candidates.
+                    per_state_limit = max(4, -(-per_branch_limit // len(state_jurs)))
+                    for state_jur in state_jurs:
+                        queries.append(
+                            EvidenceQuery(
+                                q=primary_q,
+                                jurisdictions=[state_jur],
+                                doc_types=[DocType.STATE_LAW],
+                                search_mode=search_mode,
+                                semantic_weight=semantic_weight,
+                                limit=per_state_limit,
+                            )
+                        )
+                else:
+                    queries.append(
+                        EvidenceQuery(
+                            q=primary_q,
+                            jurisdictions=state_jurs,
+                            doc_types=[DocType.STATE_LAW],
+                            search_mode=search_mode,
+                            semantic_weight=semantic_weight,
+                            limit=per_branch_limit,
+                        )
                     )
-                )
 
             # Run up to 2 secondary translated sub-queries across target_jurs (never None)
             for sec_q in plan.secondary_queries[:2]:
@@ -1149,6 +1225,7 @@ class LegalAnalystAgent:
                 try:
                     suggested_items, suggested_fetched = await suggested_task
                     collected.extend(suggested_items)
+                    anchor_ids.update(it.evidence_id for it in suggested_items)
                 except Exception as exc:
                     logger.warning("Suggested citation resolution failed cleanly: %s", exc)
             for outcome in search_outcomes:
@@ -1195,7 +1272,7 @@ class LegalAnalystAgent:
 
         # Step 2c: Sufficiency gate + Firecrawl instant legal web search for evidence gaps
         evidence_gaps = assess_jurisdiction_gaps(
-            collected, target_jurs, plan.english_search_query
+            collected, target_jurs, plan.english_search_query, anchor_ids=anchor_ids
         )
         firecrawl_queries: list[str] = []
         firecrawl_errors: list[str] = []
